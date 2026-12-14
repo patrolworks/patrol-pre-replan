@@ -7,7 +7,8 @@
 
 ## Demo
 
-<!-- The command run through the patrol binary or CLI, and the output it produced at the head SHA. -->
+<!-- The command run through the patrol binary or CLI, and the output it produced at the head SHA.
+     (P0: the CI run is the demo.) -->
 
 ```sh
 patrol ...

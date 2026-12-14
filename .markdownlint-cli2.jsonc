@@ -7,5 +7,5 @@
     "MD041": false
   },
   "globs": ["**/*.md"],
-  "ignores": ["**/node_modules/**", ".harness/**"]
+  "ignores": ["**/node_modules/**"]
 }

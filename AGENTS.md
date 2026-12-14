@@ -29,7 +29,7 @@ A card that will not fit in one day is split before work starts.
 - Only the open phase, as set by the maintainer, is built. Its cards do not change while it is open.
 - A new idea, a refactor or a non-blocking finding goes to the maintainer's backlog, not into the open pull request.
 - A fix enters the phase only if the defect breaks a card's acceptance.
-- Notes kept outside the repository are not specifications.
+- The maintainer's approved card is the specification for the pull request.
 
 ## Rigor
 
