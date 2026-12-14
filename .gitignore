@@ -1,0 +1,12 @@
+node_modules/
+.harness/
+.DS_Store
+coverage/
+dist/
+artifacts/
+*.log
+*.tsbuildinfo
+.env
+.env.*
+!.env.example
+test/tmp/
