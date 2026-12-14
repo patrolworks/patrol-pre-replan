@@ -11,7 +11,7 @@ Patrol works standalone. Three optional extensions can be added when needed:
 ## Status
 
 **Phase P0 (foundation).** This repository currently contains the Bun and TypeScript workspace setup, checks, and CI
-workflow. No product command exists yet; `P1` and `P2` are specified in [PHASES.md](PHASES.md).
+workflow. No product command exists yet.
 
 ## Usage
 
@@ -24,8 +24,6 @@ bun run check
 
 ## Documentation
 
-- [PHASES.md](PHASES.md) — frozen horizon (`P0`–`P2`), demos, and acceptance criteria
-- [BACKLOG.md](BACKLOG.md) — deferred work and entry triggers
 - [AGENTS.md](AGENTS.md) — workflow, review rules, and scope limits
 
 ## License

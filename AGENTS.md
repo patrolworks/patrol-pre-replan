@@ -1,7 +1,7 @@
 # AGENTS.md
 
-How a change is made in this repository, by a person or a coding agent. Scope lives in
-[PHASES.md](PHASES.md); everything else waits in [BACKLOG.md](BACKLOG.md).
+How a change is made in this repository, by a person or a coding agent. The open phase and the roadmap are set by
+the maintainer and stated on each card; deferred work lives outside this repository.
 
 ## Roles
 
@@ -26,8 +26,8 @@ A card that will not fit in one day is split before work starts.
 
 ## Scope is frozen
 
-- Only the open phase in `PHASES.md` is built. Its cards do not change while it is open.
-- A new idea, a refactor or a non-blocking finding goes to `BACKLOG.md`, not into the open pull request.
+- Only the open phase, as set by the maintainer, is built. Its cards do not change while it is open.
+- A new idea, a refactor or a non-blocking finding goes to the maintainer's backlog, not into the open pull request.
 - A fix enters the phase only if the defect breaks a card's acceptance.
 - Notes kept outside the repository are not specifications.
 
@@ -44,7 +44,7 @@ failure occurs a second time.
 ## Review and the cut rule
 
 - The reviewer returns three lists: **blocking**, **not blocking** and **verified**. The not-blocking items go to
-  `BACKLOG.md`; they do not open follow-up pull requests during the phase.
+  the maintainer's backlog; they do not open follow-up pull requests during the phase.
 - A card has **two review rounds** at most. After that, or once it runs over its time limit, the lead cuts it: the
   card is split or its scope is reduced, never extended.
 

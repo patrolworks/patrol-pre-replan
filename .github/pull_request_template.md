@@ -1,6 +1,6 @@
 ## Card
 
-<!-- Which card in PHASES.md this pull request implements, in one line. -->
+<!-- Which card in the open phase this pull request implements, in one line. -->
 
 **Level:** normal | risk
 <!-- keep one; risk = secrets, authentication, destructive operations on a machine, forge credentials, network -->
@@ -32,7 +32,7 @@ patrol ...
 ## Scope
 
 - **In:**
-- **Out of scope:** <!-- what this pull request does not do; new ideas go to BACKLOG.md -->
+- **Out of scope:** <!-- what this pull request does not do; new ideas go to the maintainer's backlog -->
 
 ## Checklist
 
