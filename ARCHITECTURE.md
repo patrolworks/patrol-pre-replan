@@ -10,13 +10,15 @@ This document describes the code and state that exist in this repository today.
 - `packages/harness/prompts/review-turn.v1.md` is the versioned review prompt (`review-turn/1`) and
   `packages/harness/examples/result-review.v1.json` is the canonical `result/1` example with located findings.
 - `packages/harness/src/errors.ts` defines `HarnessError` with stable codes (`prompt`, `placeholder`, `example`,
-  `executor`).
+  `executor`, `limit`, `url`).
 - `packages/harness/src/prompt.ts` renders the prompt template, checks required slots and unresolved placeholders, and
   loads the versioned prompt and example files.
 - `packages/harness/src/preflight.ts` runs the offline preflight of the real prompt and example through the real
   `result/1` parser.
 - `packages/harness/src/executor.ts` defines the `TurnExecutor` contract, the external executor adapter with an
   injected transport, the deterministic in-memory stub transport, and the executor default selection.
+- `packages/harness/src/http-transport.ts` implements the opt-in loopback HTTP transport, URL validation, the
+  one-POST-per-run call limit, and the controller-memory credential boundary.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
 - `packages/runner/src/barrier.ts` implements the deterministic test barrier, restricted to a private test-owned
@@ -27,8 +29,8 @@ This document describes the code and state that exist in this repository today.
 - `packages/runner/src/fake-child.ts` and `packages/runner/src/fake.ts` are the deterministic fake executor. The
   fixture file `.patrol/fake.json` may override the target path, file content, and result fields, and may set
   deterministic timing controls (`delayMs`, `ignoreTerm`, `holdAfterEffectMs`) used by tests.
-- `packages/runner/src/run.ts` owns a run: state, disposable workspace, child process, validation, cancellation, and
-  reconciliation.
+- `packages/runner/src/run.ts` owns a run: state, disposable workspace or turn directory, fake child process or
+  in-process external call, validation, cancellation, and reconciliation.
 - `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
 - `packages/runner/src/phase.ts` holds the recovery evidence for the window between taking the turn and recording
   the child: the create-only `turn-proof/1` record and the atomic, write-ahead `phase/1` marker.
@@ -39,8 +41,10 @@ This document describes the code and state that exist in this repository today.
 ## Command and run identity
 
 `patrol run --repo <fixture> --card <card.md>` runs one card against a repository whose `HEAD` must equal the card
-base. The card content (base, allowlist, brief) produces a stable run key. Distinct cards in the same repository get
-distinct keys.
+base. The default executor is the deterministic fake. An explicit opt-in adds
+`--executor external --url <loopback-url> [--timeout-ms <ms>]`; the external credential, when needed, is read from
+`PATROL_EXTERNAL_API_KEY` into the controller's memory. The card content (base, allowlist, brief) produces a stable
+run key. Distinct cards in the same repository get distinct keys.
 
 The run state lives in the repository's Git metadata, outside the checkout and working tree:
 
@@ -52,8 +56,10 @@ The run state lives in the repository's Git metadata, outside the checkout and w
 ```
 
 `state.json` uses schema `run/1`. It stores the run identity (`key`, task identity, base, card digest), status
-(`prepared`, `running`, `completed`, `interrupted`, or `failed`), cause, controller PID, child PID, workspace paths,
-and effect metadata. State writes are atomic (temporary file plus rename).
+(`prepared`, `running`, `completed`, `reviewed`, `interrupted`, or `failed`), cause, controller PID, child PID,
+workspace paths, effect metadata, and `result` (the validated `result/1` payload for a `reviewed` run, otherwise
+`null`). A `reviewed` state has `effect: null`, no PID and no workspace paths. State writes are atomic (temporary
+file plus rename).
 
 The identity is written as `prepared` before any turn or effect starts. A second invocation of the same card reopens
 the same run by that key and never creates a second effect.
@@ -87,9 +93,10 @@ the same run by that key and never creates a second effect.
    state is persisted and the cleanup is done, so a crashed cleanup can be retried. `phase/1`
    (`{ schema, runKey, nonce, phase }`) is written atomically, write-ahead, before each step that can leave
    something behind: `worktree-pre` before the worktree is created, `worktree-invoke` immediately before the
-   `git worktree add` call, `worktree-done` only after it returned successfully, and `spawn-attempted` immediately
-   before the spawn. A phase write that does not succeed stops the step it precedes, and an older phase is never
-   reused as authorisation for an operation already started.
+   `git worktree add` call, `worktree-done` only after it returned successfully, `executor-invoke` immediately
+   before the external HTTP call, and `spawn-attempted` immediately before the fake child spawn. A phase write that
+   does not succeed stops the step it precedes, and an older phase is never reused as authorisation for an
+   operation already started.
 
    | state | reopening does |
    | --- | --- |
@@ -97,6 +104,7 @@ the same run by that key and never creates a second effect.
    | `running`, `childPid` recorded | the P2 path, unchanged |
    | `running`, null `childPid`, phase `worktree-pre` or `worktree-done` | proves the Git command is not in flight, cleans its own worktree and turn directory with the ownership rules of O2.2a, writes `interrupted`, sends no signal |
    | `running`, null `childPid`, phase `worktree-invoke` | refuses with `error: state:` and preserves everything: a worktree command may be running |
+   | `running`, null `childPid`, phase `executor-invoke` | refuses with `error: state:` before ownership resolution, signaling or cleanup and preserves everything: an external HTTP call may be in flight and is never repeated |
    | `running`, null `childPid`, phase `spawn-attempted` | refuses with `error: state:` and preserves everything: a child may exist |
    | `running`, null `childPid`, no proof, no phase, unreadable or invalid JSON, or a run key/nonce that does not match the proof | refuses with `error: state:` and preserves everything |
 
@@ -111,6 +119,46 @@ the same run by that key and never creates a second effect.
    again.
 
 A run with a distinct card key can still run in the same repository.
+
+## External executor path (opt-in in-process HTTP)
+
+`patrol run --executor external --url <loopback-url> [--timeout-ms <ms>]` substitutes the in-process HTTP executor
+for the fake child in that run. The default remains the fake, `CI_EXECUTORS` contains only `fake`, and no provider
+or public-network client is implemented; only the loopback transport exists, with a local stub in tests.
+
+1. Before creating run state, the runner validates the opt-in configuration: the URL must target `127.0.0.1` or
+   `::1` (no other host, no userinfo, query or fragment), the credential must be present in controller memory, and
+   the timeout must be positive. It runs the offline preflight against the real prompt and canonical example and
+   renders the actual prompt with the card's task identity, brief and allowlist (reusing `runPreflight` and
+   `renderPromptTemplate`). Failure here makes no HTTP call.
+2. The new run acquires the private turn directory, owner evidence and `turn-proof/1` as usual, writes `running`
+   with the turn-root path and `childPid: null`, and publishes the write-ahead phase `executor-invoke`. A phase
+   publication failure stops before the HTTP call. There is no worktree, no `spawn-attempted`, no fake child, no
+   `turn.json`, no `effect/`, no local branch, no `evidence/1` and no `receipt/1` in this path; `childPid` stays
+   null throughout.
+3. The loopback transport sends one POST with JSON `{ prompt, task, workspace }` and the credential only in the
+   `Authorization: Bearer` header; it refuses redirects and never puts the credential in the URL, body, error text
+   or logs. The response body is required to be JSON; it is rejected if it echoes the credential, contains a
+   placeholder, is not valid `result/1`, or exceeds the timeout (default 120000 ms, measured with `AbortSignal`).
+   There is no retry on timeout, HTTP error or invalid result. A transport instance permits one POST per run and
+   refuses a second attempt with the `limit` code.
+4. On a valid result, after the optional test barrier, the runner writes the terminal state `reviewed` with
+   `effect: null`, no PIDs or workspace paths, and the validated `result/1` payload in `state.result`. Only then
+   does it discard the phase/proof records and remove the owned turn directory. The command prints
+   `status: reviewed` with the result JSON. Reopening a `reviewed` run returns the stored result and makes zero HTTP
+   calls. A hard kill during `executor-invoke`, including after the response and before the terminal write, loses
+   the in-memory result and reopening refuses with `error: state:` without signaling, cleaning up or calling again.
+5. Failures before the terminal state (phase publication, timeout, transport error, invalid response) follow the
+   existing failure cleanup and persist `failed`; later invocations report the stored failure and do not call
+   again. `receipt/1`, `evidence/1` and `result/1` contracts are unchanged.
+
+Credential, ownership and duration: the runner owns the turn directory, Git state and cleanup; the external adapter
+and transport receive only the prompt, task identity and workspace path for the bounded call and never receive
+forge credentials in child or Git environments. The credential stays in controller and transport memory, is
+removed from the controller environment before child/Git calls, and is absent from argv, URLs, prompt, request
+body, turn directory, phase/proof records, state, result, receipt, error messages and test-stub output. The timeout
+bound plus `AbortSignal` limits the controller's wait; killing the controller or aborting the local request does not
+prove the remote provider stopped, so reopening never repeats the call.
 
 ## Files and effects
 
@@ -150,7 +198,9 @@ remote, credential, push, pull request or network call.
 
 ## Harness prompt, preflight, and executor boundary
 
-The first real harness is prepared offline; no external harness is called by `patrol run` or in CI in this card.
+The first real harness is prepared offline; `patrol run` still defaults to the deterministic fake and no paid provider
+call is made by the command or CI. The opt-in in-process HTTP path above is limited to loopback targets with a local
+stub in tests.
 `packages/harness/prompts/review-turn.v1.md` (`review-turn/1`) is the versioned review prompt and
 `packages/harness/examples/result-review.v1.json` is the canonical `result/1` example with located findings. The
 prompt template requires slots for task id, base and candidate, card brief, allowed paths and the canonical
@@ -173,16 +223,16 @@ The external execution boundary is defined in `packages/harness/src/executor.ts`
   (default 120000 ms), and rejects with an `executor` error on timeout, invalid response or transport failure
   without echoing transport error text.
 - `StubExternalTransport` is the deterministic in-memory transport used by tests: it records requests and returns a
-  cloned result without any network call. No network transport is implemented in this repository.
-- `DEFAULT_EXECUTOR` is `fake`, `resolveExecutorKind()` accepts only `fake`, and `CI_EXECUTORS` contains only `fake`.
-  `patrol run` still always uses the deterministic fake child executor (`fake-child.ts`/`fake.ts`); there is no CLI
-  switch for the external adapter.
+  cloned result without any network call. `LoopbackHttpTransport` is the only network transport in the repository
+  and is restricted to loopback targets with a one-POST-per-run limit.
+- `DEFAULT_EXECUTOR` is `fake`, `resolveExecutorKind()` returns `external` only when explicitly requested, and
+  `CI_EXECUTORS` contains only `fake`. `patrol run` uses the deterministic fake child executor
+  (`fake-child.ts`/`fake.ts`) unless the explicit `--executor external` opt-in is given.
 
-Ownership and duration: the runner owns the disposable workspace, turn directory, Git state and cleanup for the
+Ownership and duration: the runner owns the disposable workspace/turn directory, Git state and cleanup for the
 whole run; the external adapter and transport receive the workspace path only as input for the bounded call and
 never remove resources, create refs or receive forge credentials. The adapter bounds a call with its timeout and
-abort signal; the runner remains the owner of the turn lifecycle, and no real external call or paid model is made
-in CI.
+abort signal; the runner remains the owner of the turn lifecycle, and no provider call or paid model is made in CI.
 
 ## State storage and boundaries
 
@@ -194,5 +244,5 @@ The workspace is a disposable Git worktree inside the repository's Git metadata 
 invocations and independent of `TMPDIR`; cleanup trusts only owner evidence verified before removal. See
 [SECURITY.md](SECURITY.md) for the trust boundary and secret rules.
 
-Not present yet: remote forge integration and pull requests; extensions, parallel runs, API, UI, and paid model
-calls.
+Not present yet: a provider-backed or public-network harness transport, paid model calls, remote forge integration
+and pull requests; extensions, parallel runs, API, and UI.

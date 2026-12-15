@@ -20,6 +20,7 @@ export const PHASES = [
   "worktree-pre",
   "worktree-invoke",
   "worktree-done",
+  "executor-invoke",
   "spawn-attempted",
 ] as const;
 

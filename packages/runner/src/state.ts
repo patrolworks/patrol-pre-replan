@@ -1,9 +1,15 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { TaskIdentity } from "../../core/src/result.ts";
+import { type ParsedResult, parseResult, type TaskIdentity } from "../../core/src/result.ts";
 import { RunnerError } from "./errors.ts";
 
-export type RunStatus = "prepared" | "running" | "completed" | "interrupted" | "failed";
+export type RunStatus =
+  | "prepared"
+  | "running"
+  | "completed"
+  | "reviewed"
+  | "interrupted"
+  | "failed";
 
 export interface RunIdentity {
   key: string;
@@ -28,12 +34,14 @@ export interface RunState {
   workspace: string | null;
   workRoot: string | null;
   effect: RunEffect | null;
+  result: ParsedResult | null;
 }
 
 const STATUSES: readonly RunStatus[] = [
   "prepared",
   "running",
   "completed",
+  "reviewed",
   "interrupted",
   "failed",
 ];
@@ -108,21 +116,46 @@ function parseState(raw: unknown): RunState {
   ) {
     throw new RunnerError("state", "run state fields are invalid");
   }
+  const taskIdentity: TaskIdentity = { id: task.id, base: task.base, candidate: task.candidate };
+  let result: ParsedResult | null = null;
+  if (raw.result !== null && raw.result !== undefined) {
+    try {
+      result = parseResult(taskIdentity, raw.result);
+    } catch {
+      throw new RunnerError("state", "run state result is invalid");
+    }
+  }
+  const status = raw.status as RunStatus;
+  if (status === "reviewed") {
+    if (
+      result === null ||
+      effect !== null ||
+      raw.controllerPid !== null ||
+      raw.childPid !== null ||
+      raw.workspace !== null ||
+      raw.workRoot !== null
+    ) {
+      throw new RunnerError("state", "reviewed run state is invalid");
+    }
+  } else if (result !== null) {
+    throw new RunnerError("state", "run state result is unexpected");
+  }
   return {
     schema: "run/1",
     identity: {
       key: identity.key,
       base: identity.base,
       cardDigest: identity.cardDigest,
-      task: { id: task.id, base: task.base, candidate: task.candidate },
+      task: taskIdentity,
     },
-    status: raw.status as RunStatus,
+    status,
     cause: raw.cause,
     controllerPid: raw.controllerPid,
     childPid: raw.childPid,
     workspace: raw.workspace,
     workRoot: raw.workRoot,
     effect,
+    result,
   };
 }
 

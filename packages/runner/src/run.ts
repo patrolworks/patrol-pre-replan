@@ -14,7 +14,31 @@ import {
 } from "node:fs";
 import { join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
-import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
+import {
+  type ParsedResult,
+  parseResult,
+  ResultError,
+  type TaskIdentity,
+} from "../../core/src/result.ts";
+import { HarnessError } from "../../harness/src/errors.ts";
+import {
+  DEFAULT_EXTERNAL_TIMEOUT_MS,
+  type ExecutorKind,
+  ExternalExecutorAdapter,
+  resolveExecutorKind,
+} from "../../harness/src/executor.ts";
+import {
+  EXTERNAL_CREDENTIAL_ENV,
+  LoopbackHttpTransport,
+  parseLoopbackUrl,
+} from "../../harness/src/http-transport.ts";
+import { runPreflight } from "../../harness/src/preflight.ts";
+import {
+  assertNoPlaceholders,
+  loadCanonicalResultText,
+  loadReviewPromptTemplate,
+  renderPromptTemplate,
+} from "../../harness/src/prompt.ts";
 import { barrierPoint } from "./barrier.ts";
 import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
@@ -30,9 +54,19 @@ import {
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
 import { acquireTurnDir, resolveOwnedTurn, type TurnPaths } from "./turn-root.ts";
 
+export interface RunExternalOptions {
+  url: string;
+  credential: string | null;
+  timeoutMs?: number | undefined;
+  promptTemplate?: string | undefined;
+  exampleText?: string | undefined;
+}
+
 export interface RunOptions {
   repo: string;
   card: string;
+  executor?: ExecutorKind | undefined;
+  external?: RunExternalOptions | undefined;
 }
 
 export interface RunSuccess {
@@ -62,7 +96,16 @@ export interface RunInterrupted {
   receiptPath: string | null;
 }
 
-export type RunResult = RunSuccess | RunInterrupted;
+export interface RunReviewed {
+  status: "reviewed";
+  reused: boolean;
+  runKey: string;
+  base: string;
+  task: TaskIdentity;
+  result: ParsedResult;
+}
+
+export type RunResult = RunSuccess | RunInterrupted | RunReviewed;
 
 interface ReceiptFile {
   schema: "receipt/1";
@@ -88,12 +131,34 @@ const CANCEL_GRACE_MS = 400;
 const KILL_WAIT_MS = 2000;
 const CHILD_SCRIPT = join(import.meta.dir, "fake-child.ts");
 
+function childEnv(): NodeJS.ProcessEnv {
+  const env = { ...process.env };
+  delete env[EXTERNAL_CREDENTIAL_ENV];
+  return env;
+}
+
+function consumeCredential(explicit: string | null | undefined): string | null {
+  const fromEnv = process.env[EXTERNAL_CREDENTIAL_ENV];
+  delete process.env[EXTERNAL_CREDENTIAL_ENV];
+  const value = explicit ?? fromEnv;
+  return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function inertCancelSignal(): CancelSignal {
+  return {
+    cancelled: () => false,
+    promise: new Promise<"cancel">(() => undefined),
+    dispose: () => undefined,
+  };
+}
+
 function git(cwd: string, args: string[], errorCode = "repo"): string {
   try {
     return execFileSync("git", ["-C", cwd, ...args], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       maxBuffer: 64 * 1024 * 1024,
+      env: childEnv(),
     });
   } catch (error) {
     const failure = error as { stderr?: string | Buffer; message?: string };
@@ -212,6 +277,7 @@ function ownsChildProcess(pid: number, runDir: string): boolean {
     const command = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
       encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv(),
     }).trim();
     return command.includes("fake-child.ts") && command.includes(runDir);
   } catch {
@@ -416,10 +482,58 @@ function interruptedFromState(runDir: string, state: RunState, task: TaskIdentit
 }
 
 function failedState(error: unknown): Pick<RunState, "status" | "cause"> {
-  if (error instanceof RunnerError || error instanceof ResultError) {
+  if (
+    error instanceof RunnerError ||
+    error instanceof ResultError ||
+    error instanceof HarnessError
+  ) {
     return { status: "failed", cause: `${error.code}: ${error.message}` };
   }
   return { status: "failed", cause: "failed: unexpected failure" };
+}
+
+function reviewedFromState(state: RunState, task: TaskIdentity, reused: boolean): RunReviewed {
+  if (state.result === null) throw new RunnerError("state", "reviewed run is missing its result");
+  return {
+    status: "reviewed",
+    reused,
+    runKey: state.identity.key,
+    base: task.base,
+    task,
+    result: state.result,
+  };
+}
+
+interface PreparedExternalConfig {
+  url: string;
+  credential: string;
+  timeoutMs: number;
+  promptTemplate: string;
+  exampleText: string;
+}
+
+function prepareExternalConfig(
+  external: RunExternalOptions | undefined,
+  credential: string | null,
+  task: TaskIdentity,
+  card: Card,
+): PreparedExternalConfig {
+  if (external === undefined) {
+    throw new RunnerError("executor", "external executor options are missing");
+  }
+  const url = parseLoopbackUrl(external.url).toString();
+  if (credential === null) {
+    throw new RunnerError("executor", "external credential is missing");
+  }
+  const timeoutMs = external.timeoutMs ?? DEFAULT_EXTERNAL_TIMEOUT_MS;
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RunnerError("executor", "external timeout must be a positive number");
+  }
+  const promptTemplate = external.promptTemplate ?? loadReviewPromptTemplate();
+  const exampleText = external.exampleText ?? loadCanonicalResultText();
+  runPreflight({ promptTemplate, exampleText });
+  renderPromptTemplate(promptTemplate, { task, brief: card.brief, allow: card.allow }, exampleText);
+  return { url, credential, timeoutMs, promptTemplate, exampleText };
 }
 
 async function reconcile(
@@ -451,6 +565,12 @@ async function reconcile(
     }
     if (phase.nonce !== proof.nonce) {
       throw new RunnerError("state", "run phase nonce does not match the run turn proof");
+    }
+    if (phase.phase === "executor-invoke") {
+      throw new RunnerError(
+        "state",
+        "run phase is executor-invoke: an external executor call may be in flight; refusing to reconcile",
+      );
     }
     if (phase.phase === "worktree-invoke") {
       throw new RunnerError(
@@ -486,6 +606,7 @@ async function reconcile(
   state.workspace = null;
   state.workRoot = null;
   state.effect = effect;
+  state.result = null;
   // The cleanup is done; the terminal state is not written yet. The turn proof must still be here, so a second
   // re-opening after a crash at this point can finish instead of refusing forever.
   await barrierPoint("before-terminal-state");
@@ -495,6 +616,8 @@ async function reconcile(
 }
 
 export async function runCard(options: RunOptions): Promise<RunResult> {
+  const executorKind = resolveExecutorKind(options.executor);
+  const credential = consumeCredential(options.external?.credential);
   const repo = resolve(options.repo);
   if (!existsSync(repo) || !statSync(repo).isDirectory()) {
     throw new RunnerError("repo", "repository directory does not exist");
@@ -531,6 +654,15 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     }
     if (existing.status === "completed")
       return successFromState(repo, runDir, existing, task, true);
+    if (existing.status === "reviewed") {
+      discardPhaseEvidence(runDir);
+      try {
+        cleanupTurnResources(repo, gitDir, key, { workspace: null, workRoot: null });
+      } catch {
+        // The terminal result is already recorded; leftover cleanup is best effort on reopen.
+      }
+      return reviewedFromState(existing, task, true);
+    }
     if (existing.status === "interrupted") return interruptedFromState(runDir, existing, task);
     if (existing.status === "failed") {
       throw new RunnerError("failed", existing.cause ?? "run failed");
@@ -542,6 +674,11 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     throw new RunnerError("state", "run state is invalid");
   }
 
+  const externalConfig =
+    executorKind === "external"
+      ? prepareExternalConfig(options.external, credential, task, card)
+      : null;
+
   const state: RunState = {
     schema: "run/1",
     identity: { key, task, base: task.base, cardDigest: digest },
@@ -552,9 +689,10 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     workspace: null,
     workRoot: null,
     effect: null,
+    result: null,
   };
   writeState(runDir, state);
-  const cancel = createCancelSignal();
+  const cancel = executorKind === "fake" ? createCancelSignal() : inertCancelSignal();
   let terminal = false;
   try {
     const turn = acquireTurnDir(gitDir, key);
@@ -563,9 +701,65 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     const workspace = turn.workspace;
     await barrierPoint("before-work-root");
     state.status = "running";
-    state.workspace = workspace;
+    state.workspace = executorKind === "external" ? null : workspace;
     state.workRoot = turn.turnDir;
     writeState(runDir, state);
+    if (executorKind === "external") {
+      if (externalConfig === null) {
+        throw new RunnerError("executor", "external executor options are missing");
+      }
+      await barrierPoint("before-executor-invoke");
+      writePhase(runDir, { runKey: key, nonce, phase: "executor-invoke" });
+      await barrierPoint("after-executor-invoke");
+      const transport = new LoopbackHttpTransport({
+        url: externalConfig.url,
+        credential: externalConfig.credential,
+      });
+      const adapter = new ExternalExecutorAdapter(transport, {
+        timeoutMs: externalConfig.timeoutMs,
+        promptTemplate: externalConfig.promptTemplate,
+        exampleText: externalConfig.exampleText,
+      });
+      const output = await adapter.execute({
+        workspace,
+        task,
+        brief: card.brief,
+        allow: card.allow,
+      });
+      let serialized: string;
+      try {
+        serialized = JSON.stringify(output.result) ?? "";
+      } catch {
+        throw new RunnerError("result", "external result is not valid JSON");
+      }
+      if (serialized.includes(externalConfig.credential)) {
+        throw new HarnessError("executor", "external response rejected");
+      }
+      assertNoPlaceholders(serialized, "result");
+      const parsed = parseResult(task, output.result);
+      if (JSON.stringify(parsed).includes(externalConfig.credential)) {
+        throw new HarnessError("executor", "external response rejected");
+      }
+      await barrierPoint("after-executor-response");
+      state.status = "reviewed";
+      state.cause = null;
+      state.controllerPid = null;
+      state.childPid = null;
+      state.workspace = null;
+      state.workRoot = null;
+      state.effect = null;
+      state.result = parsed;
+      writeState(runDir, state);
+      terminal = true;
+      discardPhaseEvidence(runDir);
+      try {
+        cleanupTurnResources(repo, gitDir, key, { workspace: null, workRoot: null });
+      } catch {
+        // The terminal state is already persisted; a reopen retries leftover cleanup.
+      }
+      cancel.dispose();
+      return reviewedFromState(state, task, false);
+    }
     writePhase(runDir, { runKey: key, nonce, phase: "worktree-pre" });
     await barrierPoint("after-worktree-pre");
     writePhase(runDir, { runKey: key, nonce, phase: "worktree-invoke" });
@@ -589,6 +783,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     const child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
       detached: true,
       stdio: "ignore",
+      env: childEnv(),
     });
     const childPid = child.pid;
     if (childPid === undefined) throw new RunnerError("result", "fake turn could not start");
@@ -706,6 +901,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
         state.workspace = null;
         state.workRoot = null;
         state.effect = effectFromDisk(runDir);
+        state.result = null;
         writeState(runDir, state);
         discardPhaseEvidence(runDir);
       } catch {
