@@ -91,8 +91,8 @@ are all refused with a reason before the destination is touched.
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — workflow, review rules, and scope limits
-- [ARCHITECTURE.md](ARCHITECTURE.md) — implemented layout, run lifecycle, state, and effects
-- [SECURITY.md](SECURITY.md) — trust boundary and secret handling
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — implemented layout, run lifecycle, state, and effects
+- [docs/SECURITY.md](docs/SECURITY.md) — trust boundary and secret handling
 
 ## License
 
