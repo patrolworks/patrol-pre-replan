@@ -10,9 +10,10 @@ Patrol works standalone. Three optional extensions can be added when needed:
 
 ## Status
 
-**Phase P1 (deterministic run).** The repository provides the `patrol run` command with a deterministic fake executor,
-the `result/1` parser and schema, a disposable patch, and a local receipt. No paid model, database, remote branch, or
-pull request is used.
+**Phase P2 (resume and cancellation).** The repository provides the `patrol run` command with a deterministic fake
+executor, the `result/1` parser and schema, a disposable patch, a local receipt, file-based run state, controlled
+cancellation, and reconciliation after a hard kill. No paid model, database, remote branch, pull request, or
+extension is used.
 
 ## Usage
 
@@ -36,11 +37,15 @@ Add a deterministic note.
 ```
 
 A valid run leaves the fixture checkout untouched and prints the paths of the disposable `change.patch` and
-`receipt.json`.
+`receipt.json`. Run state lives under the repository's Git metadata, so invoking the same card again reopens the
+same run instead of creating a second effect. Sending SIGTERM to a running controller cancels it; a later invocation
+of the same card reconciles a hard-killed run into the `interrupted` state with a cause. A different card in the same
+repository has its own run key and can still run.
 
 ## Documentation
 
 - [AGENTS.md](AGENTS.md) — workflow, review rules, and scope limits
+- [ARCHITECTURE.md](ARCHITECTURE.md) — implemented layout, run lifecycle, state, and effects
 - [SECURITY.md](SECURITY.md) — trust boundary and secret handling
 
 ## License

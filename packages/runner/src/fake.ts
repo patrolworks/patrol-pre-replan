@@ -15,6 +15,12 @@ export interface FakeTurnOutput {
   path: string;
 }
 
+export interface FakeControls {
+  delayMs: number;
+  ignoreTerm: boolean;
+  holdAfterEffectMs: number;
+}
+
 function readOverride(workspace: string): Record<string, unknown> {
   const file = join(workspace, ".patrol", "fake.json");
   if (!existsSync(file)) return {};
@@ -28,6 +34,26 @@ function readOverride(workspace: string): Record<string, unknown> {
     throw new RunnerError("fake", "fake fixture override must be a JSON object");
   }
   return parsed as Record<string, unknown>;
+}
+
+export function readFixtureControls(workspace: string): FakeControls {
+  const override = readOverride(workspace);
+  const numberValue = (key: string): number => {
+    const value = override[key];
+    if (value === undefined) return 0;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      throw new RunnerError("fake", `${key} must be a non-negative number`);
+    }
+    return Math.floor(value);
+  };
+  if (override.ignoreTerm !== undefined && typeof override.ignoreTerm !== "boolean") {
+    throw new RunnerError("fake", "ignoreTerm must be a boolean");
+  }
+  return {
+    delayMs: numberValue("delayMs"),
+    ignoreTerm: override.ignoreTerm === true,
+    holdAfterEffectMs: numberValue("holdAfterEffectMs"),
+  };
 }
 
 function isSymlink(path: string): boolean {
@@ -74,7 +100,7 @@ function safeTarget(
   return { relativePath: segments.join("/"), absolutePath };
 }
 
-export function runFakeTurn(input: FakeTurnInput): FakeTurnOutput {
+export function executeFakeTurn(input: FakeTurnInput): FakeTurnOutput {
   const override = readOverride(input.workspace);
   const rawTarget = typeof override.path === "string" ? override.path : DEFAULT_TARGET;
   const target = safeTarget(input.workspace, rawTarget);
