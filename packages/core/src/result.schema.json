@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "result/1",
+  "title": "Patrol turn result, version 1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "task", "candidate", "category", "score", "findings"],
+  "properties": {
+    "schema": { "const": "result/1" },
+    "task": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "base", "candidate"],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "base": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+        "candidate": { "type": "string", "minLength": 1 }
+      }
+    },
+    "candidate": { "type": "string", "minLength": 1 },
+    "category": { "type": "string", "enum": ["review"] },
+    "score": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 5,
+      "description": "A score at or below 2 requires at least one finding."
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "line", "severity", "message"],
+        "properties": {
+          "path": { "type": "string", "minLength": 1 },
+          "line": { "type": ["integer", "null"], "minimum": 1 },
+          "severity": { "type": "string", "enum": ["blocking", "non-blocking"] },
+          "message": { "type": "string", "minLength": 1 }
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,81 @@
+#!/usr/bin/env bun
+import { argv, exit, stderr, stdout } from "node:process";
+import { CardError } from "../../../packages/core/src/card.ts";
+import { ResultError } from "../../../packages/core/src/result.ts";
+import { RunnerError } from "../../../packages/runner/src/errors.ts";
+import { runCard } from "../../../packages/runner/src/run.ts";
+
+const USAGE = "usage: patrol run --repo <dir> --card <file>";
+
+function usageError(message: string): never {
+  stderr.write(`error: usage: ${message}\n${USAGE}\n`);
+  exit(2);
+}
+
+function parseRunArgs(args: readonly string[]): { repo: string; card: string } {
+  let repo: string | undefined;
+  let card: string | undefined;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (arg === "--repo" || arg === "--card") {
+      const value = args[index + 1];
+      if (value === undefined || value.startsWith("--")) {
+        usageError(`${arg} requires a value`);
+      }
+      if (arg === "--repo") repo = value;
+      else card = value;
+      index += 1;
+    } else if (arg?.startsWith("--repo=")) {
+      repo = arg.slice("--repo=".length);
+    } else if (arg?.startsWith("--card=")) {
+      card = arg.slice("--card=".length);
+    } else {
+      usageError(`unexpected argument: ${arg ?? ""}`);
+    }
+  }
+  if (repo === undefined || repo.length === 0) usageError("--repo is required");
+  if (card === undefined || card.length === 0) usageError("--card is required");
+  return { repo, card };
+}
+
+function fail(code: string, message: string): never {
+  stderr.write(`error: ${code}: ${message}\n`);
+  exit(1);
+}
+
+function main(): void {
+  const [command, ...rest] = argv.slice(2);
+  if (command === "--help" || command === "-h") {
+    stdout.write(`${USAGE}\n`);
+    return;
+  }
+  if (command !== "run") usageError(command ? `unknown command: ${command}` : "missing command");
+  const options = parseRunArgs(rest);
+  try {
+    const outcome = runCard(options);
+    stdout.write(
+      [
+        "status: ok",
+        `base: ${outcome.base}`,
+        `task: ${outcome.task.id}`,
+        `candidate: ${outcome.parsed.candidate}`,
+        `category: ${outcome.parsed.category}`,
+        `score: ${outcome.parsed.score}`,
+        `patch: ${outcome.patchPath}`,
+        `receipt: ${outcome.receiptPath}`,
+        "",
+      ].join("\n"),
+    );
+  } catch (error) {
+    if (
+      error instanceof ResultError ||
+      error instanceof RunnerError ||
+      error instanceof CardError
+    ) {
+      fail(error.code, error.message);
+    }
+    fail("internal", "unexpected failure");
+  }
+}
+
+main();
