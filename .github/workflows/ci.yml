@@ -50,6 +50,28 @@ jobs:
             "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}"
           echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+      - name: Gitleaks self-test
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/leak"
+          rm -rf "$fixture"
+          mkdir -p "$fixture"
+          # Generated at run time: no tracked file holds the synthetic secret.
+          token="ghp_$(openssl rand -hex 18)"
+          printf 'GITHUB_TOKEN=%s\n' "$token" > "$fixture/leak.env"
+          set +e
+          (
+            cd "$fixture"
+            "$RUNNER_TEMP/gitleaks" dir . --config "$GITHUB_WORKSPACE/.gitleaks.toml" --redact \
+              --no-banner --exit-code 1
+          )
+          code=$?
+          set -e
+          if [ "$code" -ne 1 ]; then
+            echo "gitleaks self-test: expected exit 1 on the synthetic secret, got $code"
+            exit 1
+          fi
+          echo "gitleaks self-test: synthetic secret detected (exit 1)"
       - name: Gitleaks tree
         run: >-
           "$RUNNER_TEMP/gitleaks" dir . --config .gitleaks.toml --redact --no-banner --exit-code 1
