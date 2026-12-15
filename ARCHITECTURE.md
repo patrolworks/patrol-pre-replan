@@ -5,6 +5,8 @@ This document describes the code and state that exist in this repository today.
 ## Layout
 
 - `packages/core/src/card.ts` parses the card front matter (`base`, `allow`) and brief.
+- `packages/forge/src/local.ts` publishes one completed run into an explicit local bare repository; `errors.ts` holds
+  its stable error codes.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
 - `packages/runner/src/barrier.ts` implements the deterministic test barrier, restricted to a private test-owned
@@ -20,7 +22,7 @@ This document describes the code and state that exist in this repository today.
 - `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
 - `packages/runner/src/turn-root.ts` owns the stable per-repository turn root, publishes atomic owner evidence
   before acquiring resources, and verifies ownership before any cleanup.
-- `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and prints the outcome.
+- `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and the forge and prints the outcome.
 
 ## Command and run identity
 
@@ -97,6 +99,25 @@ the base commit's timestamp, which means recreating a deleted branch reproduces 
 adding another one. Branch creation uses create-only `update-ref`, so a concurrent ref is never overwritten. A branch
 that already exists at a different commit is left alone and the run fails with a `branch` error rather than moving
 it; an existing branch without its evidence is refused with a `state` error.
+
+## Local forge
+
+`patrol forge --repo <dir> --run <run-key> --bare <dir>` publishes a completed run into a local bare repository. It
+consumes only what the run already left on disk and never starts a turn. The order is fixed so that a refusal leaves
+the destination untouched:
+
+1. The run exists under the repository's Git directory and its state says `completed`; any other status is refused.
+2. The patch exists, the receipt (`receipt/1`) is readable, and the patch hash matches the receipt.
+3. `evidence/1` exists, belongs to this run, and names the same base and the same patch hash.
+4. The recorded commit exists in the source repository, its parent is the receipt base, and its tree equals the tree
+   obtained by applying the patch to that base — which is what makes it the commit of this run.
+5. The destination exists, is a directory and is a bare repository.
+6. `refs/heads/patrol/<run-key>` is absent, or already at that commit (reported as `reused: true`). A branch at any
+   other commit is refused and never moved.
+
+Only after all six checks does the command copy the commit into the destination (`git fetch` of that object without a
+fetch head) and create the ref with an empty expected old value, so a concurrent ref is never overwritten. There is no
+remote, credential, push, pull request or network call.
 
 ## State storage and boundaries
 

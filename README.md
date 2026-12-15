@@ -10,10 +10,11 @@ Patrol works standalone. Three optional extensions can be added when needed:
 
 ## Status
 
-**Wave 2 (branch and evidence).** The repository provides the `patrol run` command with a deterministic fake
-executor, the `result/1` parser and schema, a disposable patch, a local receipt, file-based run state, controlled
-cancellation, reconciliation after a hard kill, and a local branch with its evidence file for completed runs only.
-No paid model, database, remote branch, pull request, or extension is used.
+**Wave 3 (local forge).** The repository provides the `patrol run` command with a deterministic fake executor, the
+`result/1` parser and schema, a disposable patch, a local receipt, file-based run state, controlled cancellation,
+reconciliation after a hard kill, a local branch with its evidence file for completed runs only, and `patrol forge`,
+which publishes a completed run into an explicit local bare repository. No paid model, database, remote, credential,
+push, pull request or extension is used.
 
 ## Usage
 
@@ -23,6 +24,7 @@ Requires [Bun](https://bun.sh).
 bun install
 bun run check
 bun run patrol -- run --repo <fixture> --card <card.md>
+bun run patrol -- forge --repo <fixture> --run <run-key> --bare <destination.git>
 ```
 
 The card is Markdown with front matter naming the base commit and the allowed paths, followed by the brief:
@@ -44,6 +46,14 @@ invocation of the same card reconciles a hard-killed run into the `interrupted` 
 was recorded. If the controller died after the spawn but before recording the child PID, reopening refuses with a
 state error and preserves the run state. A different card in the same repository has its own run key and can still
 run.
+
+`patrol forge` publishes one completed run into a local bare repository, offline and without a credential: it reads
+the run state, the receipt and `evidence/1`, checks that the patch hash matches both and that the recorded commit is
+the commit that applies that patch over the base, and only then creates `refs/heads/patrol/<run-key>` in the bare
+repository, pointing at that commit. The ref is created once: repeating the command for the same commit reports
+`reused: true` and changes nothing. A run that is not completed, a missing or invalid receipt or evidence, a patch or
+commit that diverges, a destination that is missing or not bare, and a branch that already exists at another commit
+are all refused with a reason before the destination is touched.
 
 ## Documentation
 
