@@ -1,0 +1,20 @@
+{
+  "schema": "context/1",
+  "base": "0123456789abcdef0123456789abcdef01234567",
+  "allow": ["patrol-note.md"],
+  "maxBytes": 16384,
+  "maxFileBytes": 4096,
+  "files": [
+    {
+      "path": "patrol-note.md",
+      "bytes": 39,
+      "totalBytes": 39,
+      "lines": 4,
+      "truncated": false,
+      "content": "# Note\n\nDeterministic note for review.\n"
+    }
+  ],
+  "omitted": [],
+  "bytes": 39,
+  "truncated": false
+}
