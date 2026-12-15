@@ -7,11 +7,15 @@ This document describes the code and state that exist in this repository today.
 - `packages/core/src/card.ts` parses the card front matter (`base`, `allow`) and brief.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
+- `packages/runner/src/branch.ts` builds the deterministic commit that applies a run patch, creates the local branch
+  create-only, and reads and writes the `evidence/1` file.
+- `packages/runner/src/errors.ts` defines `RunnerError`, the runner error type carrying a stable code.
+- `packages/runner/src/fake-child.ts` and `packages/runner/src/fake.ts` are the deterministic fake executor. The
+  fixture file `.patrol/fake.json` may override the target path, file content, and result fields, and may set
+  deterministic timing controls (`delayMs`, `ignoreTerm`, `holdAfterEffectMs`) used by tests.
 - `packages/runner/src/run.ts` owns a run: state, disposable workspace, child process, validation, cancellation, and
   reconciliation.
-- `packages/runner/src/fake.ts` and `fake-child.ts` are the deterministic fake executor. The fixture file
-  `.patrol/fake.json` may override the target path, file content, and result fields, and may set deterministic timing
-  controls (`delayMs`, `ignoreTerm`, `holdAfterEffectMs`) used by tests.
+- `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
 - `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and prints the outcome.
 
 ## Command and run identity
@@ -43,35 +47,40 @@ the same run by that key and never creates a second effect.
    `running` with the workspace paths and controller PID.
 3. Start the fake executor as a detached child process in its own process group, record its PID, and wait for it.
 4. On success, read and validate `result/1`, stage the workspace change, check every changed path against the card
-   allowlist, and compute the patch and receipt. Write the patch, the receipt and the evidence file into a temporary
-   directory, point the run's local branch at a commit that applies the patch over the base, and rename the directory
-   to `effect/` once. Clean the worktree and temporary files, then write `completed`. Re-invoking a completed run
-   returns the existing `effect/change.patch`, `effect/receipt.json` and `effect/evidence.json` without rewriting
-   them, and only recreates the local branch if it was deleted.
+   allowlist, and compute the patch and receipt. Write the patch and the receipt into a temporary directory, assert
+   that no local branch already points at a different commit, and rename the directory to `effect/` once. Clean the
+   worktree and temporary files, then write `completed`. Only on the completed path, after `completed` is written,
+   create the run's local branch at the deterministic commit that applies the patch over the base and write the
+   evidence file. Re-invoking a completed run returns the existing `effect/change.patch`, `effect/receipt.json` and
+   `effect/evidence.json` without rewriting them; it recreates a deleted branch create-only, and refuses a branch at
+   another commit or a branch without evidence.
 5. On controlled cancellation (SIGTERM or SIGINT to the controller), send SIGTERM to the child process group, wait a
    short grace period, and send SIGKILL if the child has not exited. Remove the worktree and temporary files, write
-   `interrupted` with the cause, and leave no effect.
+   `interrupted` with the cause, and leave no effect, local branch or evidence.
 6. On hard kill of the controller (SIGKILL), cleanup does not run. The next invocation of the same card finds
    `prepared` or `running` with a dead controller, kills any surviving child process group, removes the recorded
    worktree and temporary files, preserves any effect already written, writes `interrupted` with the cause, and
-   reports it. Re-invoking an interrupted run reports the stored state without running the turn again.
+   reports it. No local branch or evidence exists for an interrupted run. Re-invoking an interrupted run reports the
+   stored state without running the turn again.
 
 A run with a distinct card key can still run in the same repository.
 
 ## Files and effects
 
-A successful run produces three files in its effect directory: `change.patch` (applicable with `git apply`),
-`receipt.json` (schema `receipt/1`) and `evidence.json` (schema `evidence/1`). The receipt contains only constrained
-metadata: run key, task id, base,
-candidate, category, score, finding count, and the patch file name and SHA-256. It does not copy the brief or finding
-messages, so operator input and turn text cannot leak into the receipt.
+A completed run produces three files in its effect directory: `change.patch` (applicable with `git apply`),
+`receipt.json` (schema `receipt/1`) and `evidence.json` (schema `evidence/1`). `change.patch` and `receipt.json` are
+written when the effect directory is created; `evidence.json` is written only after the run reaches `completed`. The
+receipt contains only constrained metadata: run key, task id, base, candidate, category, score, finding count, and
+the patch file name and SHA-256. It does not copy the brief or finding messages, so operator input and turn text
+cannot leak into the receipt.
 
 The evidence file records the run key, the base, the local branch (`patrol/<run-key>`), the commit that branch points
 at, and the patch file name and SHA-256. The commit is built with Git plumbing from the base tree and the patch, so
 the checkout and its working tree are never touched, and it is deterministic: author and committer dates are pinned to
 the base commit's timestamp, which means recreating a deleted branch reproduces the exact same commit instead of
-adding another one. A branch that already exists at a different commit is left alone and the run fails with a
-`branch` error rather than moving it.
+adding another one. Branch creation uses create-only `update-ref`, so a concurrent ref is never overwritten. A branch
+that already exists at a different commit is left alone and the run fails with a `branch` error rather than moving
+it; an existing branch without its evidence is refused with a `state` error.
 
 ## State storage and boundaries
 

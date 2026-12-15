@@ -1,5 +1,4 @@
 node_modules/
-.harness/
 .DS_Store
 coverage/
 dist/

@@ -108,28 +108,30 @@ function resolveRef(repo: string, branch: string): string | null {
   }
 }
 
+function createRef(repo: string, branch: string, commit: string): void {
+  // Empty old value: update-ref only creates the ref when it does not exist yet.
+  git(repo, ["update-ref", `refs/heads/${branch}`, commit, ""]);
+}
+
 /**
- * Point `refs/heads/<branch>` at the commit that applies the patch, without touching the checkout.
- *
- * Idempotent: an existing branch already at that commit is left alone. A branch at any other commit
- * belongs to someone else and is never moved.
+ * Fresh-run preflight: a branch already pointing at a different commit is never overwritten.
+ * The ref itself is created only on the completed path, after `effect/` is renamed and `completed` is written.
  */
-export function ensureBranch(
+export function assertBranchAvailable(
   repo: string,
   runKey: string,
   base: string,
   patchFile: string,
   patchSha256: string,
-): { branch: string; commit: string } {
+): void {
   const branch = branchName(runKey);
-  const commit = commitPatch(repo, base, patchFile, patchSha256, runKey);
   const existing = resolveRef(repo, branch);
-  if (existing === commit) return { branch, commit };
-  if (existing !== null) {
+  if (existing === null) return;
+  const expected = commitPatch(repo, base, patchFile, patchSha256, runKey);
+  if (existing !== expected) {
     throw new RunnerError("branch", `local branch ${branch} already exists at another commit`);
   }
-  git(repo, ["update-ref", `refs/heads/${branch}`, commit]);
-  return { branch, commit };
+  throw new RunnerError("state", `local branch ${branch} already exists without run evidence`);
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -190,8 +192,9 @@ export function makeEvidence(
 }
 
 /**
- * Reopen path: make sure the recorded branch still exists at the recorded commit and that the evidence
- * file describes it, writing the file back if it was lost. Nothing is recomputed when it is consistent.
+ * Reopen path: verify that the existing branch is at the commit expected for this run patch, and that
+ * the evidence file describes it. A missing branch is recreated create-only; a branch at another commit
+ * or a branch without evidence is refused instead of adopting whatever commit the branch points at.
  */
 export function ensureExisting(
   repo: string,
@@ -203,20 +206,23 @@ export function ensureExisting(
 ): BranchOutcome {
   const file = evidencePath(runDir);
   const branch = branchName(runKey);
+  const expected = commitPatch(repo, base, patchFile, patchSha256, runKey);
   const stored = readEvidence(file);
+  if (stored !== null && stored.commit !== expected) {
+    throw new RunnerError("state", "run evidence does not match the run patch");
+  }
   const resolved = resolveRef(repo, branch);
-  let commit: string;
   if (resolved !== null) {
-    // The branch is the source of truth; a branch at any other commit belongs to someone else.
-    if (stored !== null && stored.commit !== resolved) {
+    if (resolved !== expected) {
       throw new RunnerError("branch", `local branch ${branch} already exists at another commit`);
     }
-    commit = resolved;
+    if (stored === null) {
+      throw new RunnerError("state", `local branch ${branch} exists without run evidence`);
+    }
   } else {
-    commit = commitPatch(repo, base, patchFile, patchSha256, runKey);
-    git(repo, ["update-ref", `refs/heads/${branch}`, commit]);
+    createRef(repo, branch, expected);
   }
-  const evidence: Evidence = makeEvidence(runKey, base, patchSha256, commit);
+  const evidence: Evidence = makeEvidence(runKey, base, patchSha256, expected);
   const consistent =
     stored !== null &&
     stored.run === evidence.run &&
@@ -226,5 +232,5 @@ export function ensureExisting(
     stored.patch.file === evidence.patch.file &&
     stored.patch.sha256 === evidence.patch.sha256;
   if (!consistent) writeEvidence(join(runDir, "effect"), evidence);
-  return { branch: evidence.branch, commit, evidencePath: file };
+  return { branch: evidence.branch, commit: expected, evidencePath: file };
 }
