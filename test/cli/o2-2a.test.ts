@@ -313,6 +313,9 @@ test("demo: hard kill before workRoot is recovered from the stable root with ano
     expect(prepared.workspace).toBeNull();
 
     writeFileSync(join(barrierB, "after-spawn-before-child-pid.release"), "go\n");
+    // Clone B must finish: release the worktree windows it is not meant to stop at.
+    writeFileSync(join(barrierB, "after-worktree-pre.release"), "go\n");
+    writeFileSync(join(barrierB, "after-worktree-done.release"), "go\n");
     const runningB = startCli(
       ["run", "--repo", neighbour.repo, "--card", neighbour.card],
       barrierEnv(barrierB),

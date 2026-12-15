@@ -233,6 +233,9 @@ test("demo: reopening a running run with childPid null refuses with state error 
   const fixture = makeFixture({ delayMs: 15000 });
   const barrier = mkdtempSync(join(tmpdir(), "patrol-barrier-spawn-"));
   writeFileSync(join(barrier, "before-work-root.release"), "go\n");
+  // The run only stops at the spawn window: the worktree windows are released up front.
+  writeFileSync(join(barrier, "after-worktree-pre.release"), "go\n");
+  writeFileSync(join(barrier, "after-worktree-done.release"), "go\n");
   const env = { ...process.env, PATROL_TEST_BARRIER_DIR: barrier };
   let controller: ChildProcess | undefined;
   let childPid: number | null = null;

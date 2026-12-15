@@ -30,6 +30,8 @@ This document describes the code and state that exist in this repository today.
 - `packages/runner/src/run.ts` owns a run: state, disposable workspace, child process, validation, cancellation, and
   reconciliation.
 - `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
+- `packages/runner/src/phase.ts` holds the recovery evidence for the window between taking the turn and recording
+  the child: the create-only `turn-proof/1` record and the atomic, write-ahead `phase/1` marker.
 - `packages/runner/src/turn-root.ts` owns the stable per-repository turn root, publishes atomic owner evidence
   before acquiring resources, and verifies ownership before any cleanup.
 - `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and the forge and prints the outcome.
@@ -78,18 +80,35 @@ the same run by that key and never creates a second effect.
    the ownership-verified cleanup and remove temporary files, write `interrupted` with the cause, and leave no
    effect, local branch or evidence.
 6. On hard kill of the controller (SIGKILL), cleanup does not run. The next invocation of the same card finds
-   `prepared` or `running` with a dead controller. If the state is `running` with a null child PID (the controller
-   died after the spawn and before the child PID was recorded), the reopening refuses with an explicit `state` error
-   and preserves the state, turn directory and owner evidence; it does not signal any process, scan processes, or
-   remove anything. For a `prepared` run (including the O2.2a window before `workRoot` is persisted) or a `running`
-   run with a recorded child PID, it computes the same stable turn root from the Git directory, inventories the
-   root, and verifies the persisted state paths plus the run's owner evidence before touching any path; missing or
-   invalid evidence, or a symlinked root, entry or owner, is refused with an explicit `state` error and nothing is
-   removed. When a recorded `childPid` is alive, the existing recorded-child check and SIGKILL path for that PID's
-   process group runs before cleanup. It removes only the exact worktree entry at `<turn-dir>/workspace` and the
-   owned turn directory (never a repository-wide prune), removes temporary files, preserves any effect already
-   written, writes `interrupted` with the cause, and reports it. No local branch or evidence exists for an
-   interrupted run. Re-invoking an interrupted run reports the stored state without running the turn again.
+   `prepared` or `running` with a dead controller and decides only on positive evidence.
+
+   Two records carry that evidence, and both live in the run directory. `turn-proof/1`
+   (`{ schema, runKey, nonce }`) is published create-only when the turn is acquired and is kept until the terminal
+   state is persisted and the cleanup is done, so a crashed cleanup can be retried. `phase/1`
+   (`{ schema, runKey, nonce, phase }`) is written atomically, write-ahead, before each step that can leave
+   something behind: `worktree-pre` before the worktree is created, `worktree-invoke` immediately before the
+   `git worktree add` call, `worktree-done` only after it returned successfully, and `spawn-attempted` immediately
+   before the spawn. A phase write that does not succeed stops the step it precedes, and an older phase is never
+   reused as authorisation for an operation already started.
+
+   | state | reopening does |
+   | --- | --- |
+   | `prepared` | the O2.2a cleanup path, as before |
+   | `running`, `childPid` recorded | the P2 path, unchanged |
+   | `running`, null `childPid`, phase `worktree-pre` or `worktree-done` | proves the Git command is not in flight, cleans its own worktree and turn directory with the ownership rules of O2.2a, writes `interrupted`, sends no signal |
+   | `running`, null `childPid`, phase `worktree-invoke` | refuses with `error: state:` and preserves everything: a worktree command may be running |
+   | `running`, null `childPid`, phase `spawn-attempted` | refuses with `error: state:` and preserves everything: a child may exist |
+   | `running`, null `childPid`, no proof, no phase, unreadable or invalid JSON, or a run key/nonce that does not match the proof | refuses with `error: state:` and preserves everything |
+
+   For an allowed cleanup, the run computes the same stable turn root from the Git directory, inventories the root,
+   and verifies the persisted state paths plus the run's owner evidence before touching any path; missing or invalid
+   evidence, or a symlinked root, entry or owner, is refused with an explicit `state` error and nothing is removed.
+   When a recorded `childPid` is alive, the existing recorded-child check and SIGKILL path for that PID's process
+   group runs before cleanup. It removes only the exact worktree entry at `<turn-dir>/workspace` and the owned turn
+   directory (never a repository-wide prune), removes temporary files, preserves any effect already written, writes
+   `interrupted` with the cause, and only then removes the phase and proof records. No local branch or evidence
+   exists for an interrupted run. Re-invoking an interrupted run reports the stored state without running the turn
+   again.
 
 A run with a distinct card key can still run in the same repository.
 
