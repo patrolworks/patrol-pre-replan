@@ -845,14 +845,20 @@ test("kill at executor-invoke preserves state, turn directory and owner and reop
   }
 });
 
-test("kill after the HTTP response before the terminal write loses the result and reopens without a second POST", async () => {
+test("kill after executor-responded before the terminal write completes reviewed on reopen with zero extra HTTP", async () => {
   const fixture = makeFixture();
   const secret = `ghp_${randomBytes(18).toString("hex")}`;
   const stub = startStub(validStubHandler);
   const barrier = makeBarrier();
   let controller: ChildProcess | undefined;
   try {
-    releaseBarrier(barrier, "before-work-root", "before-executor-invoke", "after-executor-invoke");
+    releaseBarrier(
+      barrier,
+      "before-work-root",
+      "before-executor-invoke",
+      "after-executor-invoke",
+      "after-executor-result",
+    );
     const running = startExternal(
       fixture,
       stub.url,
@@ -867,12 +873,12 @@ test("kill after the HTTP response before the terminal write loses the result an
     const runKey = singleRunKey(fixture.repo);
     const runDir = runDirOf(fixture.repo, runKey);
     expect(stub.requests).toHaveLength(1);
-    const before = readRawState(fixture.repo, runKey);
     const state = readState(fixture.repo, runKey);
     expect(state.status).toBe("running");
     expect(state.childPid).toBeNull();
     expect(state.result).toBeNull();
-    expect(readPhase(fixture.repo, runKey)?.phase).toBe("executor-invoke");
+    expect(readPhase(fixture.repo, runKey)?.phase).toBe("executor-responded");
+    expect(existsSync(join(runDir, "executor-result.json"))).toBe(true);
     expect(existsSync(join(runDir, "effect"))).toBe(false);
     expect(existsSync(join(turnDirOf(fixture.repo, runKey), "owner.json"))).toBe(true);
 
@@ -881,15 +887,22 @@ test("kill after the HTTP response before the terminal write loses the result an
     controller = undefined;
 
     const reopened = await runExternal(fixture, stub.url, testEnv(), ["--timeout-ms", "5000"]);
-    expect(reopened.code).toBe(1);
-    expect(reopened.stdout).toBe("");
-    expect(reopened.stderr).toContain("error: state:");
-    expect(reopened.stderr).toContain("executor-invoke");
+    expect(reopened.code).toBe(0);
+    expect(reopened.stderr).toBe("");
+    expect(field(reopened.stdout, "status")).toBe("reviewed");
+    expect(field(reopened.stdout, "reused")).toBe("true");
+    expect(
+      parseResult(taskFor(fixture), JSON.parse(field(reopened.stdout, "result"))).category,
+    ).toBe("review");
     expect(stub.requests).toHaveLength(1);
-    expect(readRawState(fixture.repo, runKey)).toBe(before);
-    expect(readState(fixture.repo, runKey).result).toBeNull();
-    expect(readPhase(fixture.repo, runKey)?.phase).toBe("executor-invoke");
-    expect(existsSync(join(turnDirOf(fixture.repo, runKey), "owner.json"))).toBe(true);
+    const recovered = readState(fixture.repo, runKey);
+    expect(recovered.status).toBe("reviewed");
+    expect(recovered.effect).toBeNull();
+    expect(recovered.result).not.toBeNull();
+    expect(readPhase(fixture.repo, runKey)).toBeNull();
+    expect(readProof(fixture.repo, runKey)).toBeNull();
+    expect(existsSync(join(runDir, "executor-result.json"))).toBe(false);
+    expect(existsSync(turnDirOf(fixture.repo, runKey))).toBe(false);
     expect(branchExists(fixture.repo, runKey)).toBe(false);
     expect(worktreeCount(fixture.repo)).toBe(1);
   } finally {

@@ -8,12 +8,13 @@ import { HarnessError } from "../../../packages/harness/src/errors.ts";
 import type { ExecutorKind } from "../../../packages/harness/src/executor.ts";
 import { EXTERNAL_CREDENTIAL_ENV } from "../../../packages/harness/src/http-transport.ts";
 import { RunnerError } from "../../../packages/runner/src/errors.ts";
-import { type RunOptions, runCard } from "../../../packages/runner/src/run.ts";
+import { abandonRun, type RunOptions, runCard } from "../../../packages/runner/src/run.ts";
 
 const USAGE =
   "usage: patrol run --repo <dir> --card <file> [--executor fake|external --url <loopback-url> " +
   "[--timeout-ms <ms>]]\n" +
-  "       patrol forge --repo <dir> --run <run-key> --bare <dir>";
+  "       patrol forge --repo <dir> --run <run-key> --bare <dir>\n" +
+  "       patrol abandon [--repo <dir>] --run <run-key> --attest <text>";
 
 function usageError(message: string): never {
   stderr.write(`error: usage: ${message}\n${USAGE}\n`);
@@ -71,6 +72,38 @@ function parseRunArgs(args: readonly string[]): ParsedRunArgs {
     if (timeoutMs !== undefined) usageError("--timeout-ms requires --executor external");
   }
   return { repo, card, executor: executorRaw, url, timeoutMs };
+}
+
+function parseAbandonArgs(args: readonly string[]): {
+  repo: string;
+  run: string;
+  attestation: string;
+} {
+  const values = new Map<string, string>();
+  const allowed = ["--repo", "--run", "--attest"];
+  for (let index = 0; index < args.length; index += 1) {
+    const raw = args[index] ?? "";
+    const [name, inline] =
+      raw.startsWith("--") && raw.includes("=")
+        ? [raw.slice(0, raw.indexOf("=")), raw.slice(raw.indexOf("=") + 1)]
+        : [raw, undefined];
+    if (!allowed.includes(name)) usageError(`unexpected argument: ${raw}`);
+    const next = inline ?? args[index + 1];
+    if (next === undefined || (inline === undefined && next.startsWith("--"))) {
+      usageError(`${name} requires a value`);
+    }
+    values.set(name, next);
+    if (inline === undefined) index += 1;
+  }
+  const repo = values.get("--repo") ?? ".";
+  const run = values.get("--run");
+  const attestation = values.get("--attest");
+  if (repo.length === 0) usageError("--repo requires a non-empty value");
+  if (run === undefined || run.length === 0) usageError("--run is required");
+  if (attestation === undefined || attestation.trim().length === 0) {
+    usageError("--attest is required and must be non-empty");
+  }
+  return { repo, run, attestation };
 }
 
 function parseForgeArgs(args: readonly string[]): { repo: string; run: string; bare: string } {
@@ -132,6 +165,24 @@ async function main(): Promise<void> {
       );
     } catch (error) {
       if (error instanceof ForgeError) fail(error.code, error.message);
+      fail("internal", "unexpected failure");
+    }
+    return;
+  }
+  if (command === "abandon") {
+    const options = parseAbandonArgs(rest);
+    try {
+      const outcome = await abandonRun(options);
+      const lines = ["status: interrupted", `run: ${outcome.runKey}`];
+      if (outcome.base !== null) lines.push(`base: ${outcome.base}`);
+      if (outcome.task !== null) lines.push(`task: ${outcome.task.id}`);
+      lines.push(`cause: ${outcome.cause}`, "");
+      stdout.write(lines.join("\n"));
+      process.exitCode = 1;
+    } catch (error) {
+      if (error instanceof RunnerError || error instanceof HarnessError) {
+        fail(error.code, error.message);
+      }
       fail("internal", "unexpected failure");
     }
     return;

@@ -1,14 +1,19 @@
 import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
+  fsyncSync,
+  linkSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   realpathSync,
   renameSync,
   rmSync,
+  type Stats,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -44,10 +49,12 @@ import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import {
+  EXECUTOR_RESULT_FILE,
   newRunNonce,
   readPhase,
   readTurnProof,
   removePhaseEvidence,
+  writeExecutorResult,
   writePhase,
   writeTurnProof,
 } from "./phase.ts";
@@ -107,6 +114,33 @@ export interface RunReviewed {
 
 export type RunResult = RunSuccess | RunInterrupted | RunReviewed;
 
+export interface AbandonOptions {
+  repo: string;
+  run: string;
+  attestation: string;
+}
+
+export interface RunAbandoned {
+  status: "interrupted";
+  runKey: string;
+  base: string | null;
+  task: TaskIdentity | null;
+  cause: "abandoned by operator";
+}
+
+const EXTERNAL_CANCELLED_CAUSE = "cancelled while waiting external response";
+const ABANDON_SCHEMA = "abandoned/1";
+const ABANDON_CAUSE = "abandoned by operator";
+const RUN_KEY_PATTERN = /^[0-9a-f]{24}$/;
+
+interface AbandonRecord {
+  schema: typeof ABANDON_SCHEMA;
+  run: string;
+  cause: typeof ABANDON_CAUSE;
+  at: string;
+  attestationSha256: string;
+}
+
 interface ReceiptFile {
   schema: "receipt/1";
   base: string;
@@ -124,6 +158,7 @@ interface ChildExit {
 interface CancelSignal {
   cancelled: () => boolean;
   promise: Promise<"cancel">;
+  signal: AbortSignal;
   dispose: () => void;
 }
 
@@ -142,14 +177,6 @@ function consumeCredential(explicit: string | null | undefined): string | null {
   delete process.env[EXTERNAL_CREDENTIAL_ENV];
   const value = explicit ?? fromEnv;
   return typeof value === "string" && value.length > 0 ? value : null;
-}
-
-function inertCancelSignal(): CancelSignal {
-  return {
-    cancelled: () => false,
-    promise: new Promise<"cancel">(() => undefined),
-    dispose: () => undefined,
-  };
 }
 
 function git(cwd: string, args: string[], errorCode = "repo"): string {
@@ -265,6 +292,7 @@ function cleanupTempFiles(runDir: string): void {
   for (const entry of readdirSync(runDir, { withFileTypes: true })) {
     if (
       entry.name.startsWith(".effect-") ||
+      entry.name.startsWith(`.${EXECUTOR_RESULT_FILE}.`) ||
       (entry.name.startsWith("state.json.") && entry.name.endsWith(".tmp"))
     ) {
       rmSync(join(runDir, entry.name), { recursive: true, force: true });
@@ -316,11 +344,13 @@ function effectFromDisk(runDir: string): RunEffect | null {
 function createCancelSignal(): CancelSignal {
   let requested = false;
   let resolveCancel: (() => void) | null = null;
+  const controller = new AbortController();
   const promise = new Promise<"cancel">((resolvePromise) => {
     resolveCancel = () => resolvePromise("cancel");
   });
   const handler = (): void => {
     requested = true;
+    controller.abort();
     resolveCancel?.();
   };
   process.on("SIGTERM", handler);
@@ -328,6 +358,7 @@ function createCancelSignal(): CancelSignal {
   return {
     cancelled: () => requested,
     promise,
+    signal: controller.signal,
     dispose: () => {
       process.removeListener("SIGTERM", handler);
       process.removeListener("SIGINT", handler);
@@ -536,6 +567,194 @@ function prepareExternalConfig(
   return { url, credential, timeoutMs, promptTemplate, exampleText };
 }
 
+function parseExternalResult(task: TaskIdentity, raw: unknown): ParsedResult {
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw) ?? "";
+  } catch {
+    throw new RunnerError("result", "external result is not valid JSON");
+  }
+  assertNoPlaceholders(serialized, "result");
+  return parseResult(task, raw);
+}
+
+function readExecutorResultIfPresent(runDir: string, task: TaskIdentity): ParsedResult | null {
+  const file = join(runDir, EXECUTOR_RESULT_FILE);
+  let stat: Stats | null = null;
+  try {
+    stat = lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new RunnerError("state", "external executor result is unreadable");
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new RunnerError("state", "external executor result is invalid");
+  }
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    throw new RunnerError("state", "external executor result is unreadable");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new RunnerError("state", "external executor result is invalid");
+  }
+  try {
+    return parseExternalResult(task, raw);
+  } catch {
+    throw new RunnerError("state", "external executor result is invalid");
+  }
+}
+
+function discardExecutorResult(runDir: string): void {
+  try {
+    rmSync(join(runDir, EXECUTOR_RESULT_FILE), { force: true });
+  } catch {
+    return;
+  }
+}
+
+function lstatIfExists(path: string): Stats | null {
+  try {
+    return lstatSync(path);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw new RunnerError("state", "run path cannot be inspected");
+  }
+}
+
+function abandonedDirectory(gitDir: string): string {
+  return join(gitDir, "patrol", "abandoned");
+}
+
+function abandonedRecordPath(gitDir: string, runKey: string): string {
+  return join(abandonedDirectory(gitDir), `${runKey}.json`);
+}
+
+function readAbandonRecord(gitDir: string, runKey: string): AbandonRecord | null {
+  const file = abandonedRecordPath(gitDir, runKey);
+  const stat = lstatIfExists(file);
+  if (stat === null) return null;
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new RunnerError("state", "run abandonment record is invalid");
+  }
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch {
+    throw new RunnerError("state", "run abandonment record is unreadable");
+  }
+  let raw: unknown;
+  try {
+    raw = JSON.parse(text);
+  } catch {
+    throw new RunnerError("state", "run abandonment record is unreadable");
+  }
+  if (
+    !isRecord(raw) ||
+    raw.schema !== ABANDON_SCHEMA ||
+    raw.run !== runKey ||
+    raw.cause !== ABANDON_CAUSE ||
+    typeof raw.at !== "string" ||
+    !Number.isFinite(Date.parse(raw.at)) ||
+    typeof raw.attestationSha256 !== "string" ||
+    !/^[0-9a-f]{64}$/.test(raw.attestationSha256)
+  ) {
+    throw new RunnerError("state", "run abandonment record is invalid");
+  }
+  return {
+    schema: ABANDON_SCHEMA,
+    run: runKey,
+    cause: ABANDON_CAUSE,
+    at: raw.at,
+    attestationSha256: raw.attestationSha256,
+  };
+}
+
+function ensureAbandonedDirectory(gitDir: string): string {
+  const directory = abandonedDirectory(gitDir);
+  let stat = lstatIfExists(directory);
+  if (stat === null) {
+    try {
+      mkdirSync(directory, { mode: 0o700 });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new RunnerError("state", "run abandonment directory could not be created");
+      }
+    }
+    stat = lstatIfExists(directory);
+  }
+  if (stat === null || stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new RunnerError("state", "run abandonment directory is invalid");
+  }
+  return directory;
+}
+
+function ensureAbandonRecord(
+  gitDir: string,
+  runKey: string,
+  attestationSha256: string,
+): AbandonRecord {
+  const existing = readAbandonRecord(gitDir, runKey);
+  if (existing !== null) return existing;
+  const directory = ensureAbandonedDirectory(gitDir);
+  const target = join(directory, `${runKey}.json`);
+  const record: AbandonRecord = {
+    schema: ABANDON_SCHEMA,
+    run: runKey,
+    cause: ABANDON_CAUSE,
+    at: new Date().toISOString(),
+    attestationSha256,
+  };
+  const temporary = join(directory, `.${runKey}.json.${process.pid}.${Date.now()}.tmp`);
+  let published = false;
+  try {
+    const descriptor = openSync(temporary, "wx", 0o600);
+    try {
+      writeFileSync(descriptor, `${JSON.stringify(record, null, 2)}\n`, { encoding: "utf8" });
+      fsyncSync(descriptor);
+    } finally {
+      closeSync(descriptor);
+    }
+    try {
+      linkSync(temporary, target);
+      published = true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") {
+        throw new RunnerError("state", "run abandonment record could not be published");
+      }
+    }
+    if (published) {
+      try {
+        const directoryDescriptor = openSync(directory, "r");
+        try {
+          fsyncSync(directoryDescriptor);
+        } finally {
+          closeSync(directoryDescriptor);
+        }
+      } catch {
+        // Directory fsync is best effort where the platform does not support it.
+      }
+    }
+  } catch (error) {
+    if (error instanceof RunnerError) throw error;
+    throw new RunnerError("state", "run abandonment record could not be published");
+  } finally {
+    rmSync(temporary, { force: true });
+  }
+  if (!published) {
+    const current = readAbandonRecord(gitDir, runKey);
+    if (current === null) {
+      throw new RunnerError("state", "run abandonment record could not be published");
+    }
+    return current;
+  }
+  return record;
+}
+
 async function reconcile(
   repo: string,
   gitDir: string,
@@ -550,6 +769,7 @@ async function reconcile(
   ) {
     throw new RunnerError("run", "run is already active");
   }
+  let respondedResult: ParsedResult | null = null;
   if (state.status === "running" && state.childPid === null) {
     // Positive proof of a pre-spawn state only: the phase must be backed by the acquisition proof of this run.
     const proof = readTurnProof(runDir);
@@ -566,19 +786,37 @@ async function reconcile(
     if (phase.nonce !== proof.nonce) {
       throw new RunnerError("state", "run phase nonce does not match the run turn proof");
     }
-    if (phase.phase === "executor-invoke") {
-      throw new RunnerError(
-        "state",
-        "run phase is executor-invoke: an external executor call may be in flight; refusing to reconcile",
-      );
-    }
-    if (phase.phase === "worktree-invoke") {
+    if (phase.phase === "executor-invoke" || phase.phase === "executor-responded") {
+      let result: ParsedResult | null = null;
+      try {
+        result = readExecutorResultIfPresent(runDir, state.identity.task);
+      } catch {
+        throw new RunnerError(
+          "state",
+          phase.phase === "executor-invoke"
+            ? "run phase is executor-invoke: its result is invalid; refusing to reconcile"
+            : "run phase is executor-responded: its result is invalid; refusing to reconcile",
+        );
+      }
+      if (result === null) {
+        if (phase.phase === "executor-invoke") {
+          throw new RunnerError(
+            "state",
+            "run phase is executor-invoke: an external executor call may be in flight or its result is missing; refusing to reconcile",
+          );
+        }
+        throw new RunnerError(
+          "state",
+          "run phase is executor-responded: the external executor result is missing; refusing to reconcile",
+        );
+      }
+      respondedResult = result;
+    } else if (phase.phase === "worktree-invoke") {
       throw new RunnerError(
         "state",
         "run phase is worktree-invoke: a worktree command may be in flight; refusing to reconcile",
       );
-    }
-    if (phase.phase === "spawn-attempted") {
+    } else if (phase.phase === "spawn-attempted") {
       throw new RunnerError(
         "state",
         "run is running without a recorded child PID and its phase is spawn-attempted: a child may exist; refusing to reconcile",
@@ -598,6 +836,20 @@ async function reconcile(
   }
   if (owned !== null) removeOwnedTurn(repo, owned);
   cleanupTempFiles(runDir);
+  if (respondedResult !== null) {
+    state.status = "reviewed";
+    state.cause = null;
+    state.controllerPid = null;
+    state.childPid = null;
+    state.workspace = null;
+    state.workRoot = null;
+    state.effect = null;
+    state.result = respondedResult;
+    writeState(runDir, state);
+    discardPhaseEvidence(runDir);
+    discardExecutorResult(runDir);
+    return state;
+  }
   const effect = effectFromDisk(runDir);
   state.status = "interrupted";
   state.cause = "interrupted: controller died before completion";
@@ -613,6 +865,99 @@ async function reconcile(
   writeState(runDir, state);
   discardPhaseEvidence(runDir);
   return state;
+}
+
+export async function abandonRun(options: AbandonOptions): Promise<RunAbandoned> {
+  const attestation = options.attestation;
+  if (typeof attestation !== "string" || attestation.trim().length === 0) {
+    throw new RunnerError("state", "abandonment attestation is required");
+  }
+  if (!RUN_KEY_PATTERN.test(options.run)) {
+    throw new RunnerError("state", "run key is invalid");
+  }
+  const repo = resolve(options.repo);
+  if (!existsSync(repo) || !statSync(repo).isDirectory()) {
+    throw new RunnerError("repo", "repository directory does not exist");
+  }
+  const gitDir = realpathSync(resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"]).trim()));
+  const runKey = options.run;
+  const runDir = join(gitDir, "patrol", "runs", runKey);
+  const record = readAbandonRecord(gitDir, runKey);
+  const runDirStat = lstatIfExists(runDir);
+  if (runDirStat === null) {
+    if (record === null) throw new RunnerError("state", "run does not exist");
+    return { status: "interrupted", runKey, base: null, task: null, cause: ABANDON_CAUSE };
+  }
+  if (runDirStat.isSymbolicLink() || !runDirStat.isDirectory()) {
+    throw new RunnerError("state", "run directory is invalid");
+  }
+  const state = readState(runDir);
+  if (state === null) {
+    if (record === null) throw new RunnerError("state", "run state is missing");
+    const owned = resolveOwnedTurn(gitDir, runKey, { workspace: null, workRoot: null });
+    if (owned !== null) removeOwnedTurn(repo, owned);
+    rmSync(runDir, { recursive: true, force: true });
+    return { status: "interrupted", runKey, base: null, task: null, cause: ABANDON_CAUSE };
+  }
+  if (state.identity.key !== runKey) {
+    throw new RunnerError("state", "run state identity does not match the run key");
+  }
+  if (state.status !== "running") {
+    throw new RunnerError("state", `run status ${state.status} cannot be abandoned`);
+  }
+  if (state.childPid !== null) {
+    throw new RunnerError("state", "run has a recorded child PID; refusing to abandon");
+  }
+  if (state.controllerPid !== null && isProcessAlive(state.controllerPid)) {
+    throw new RunnerError("state", "run controller is still alive; refusing to abandon");
+  }
+  const proof = readTurnProof(runDir);
+  if (proof === null) {
+    throw new RunnerError("state", "run turn proof is missing; refusing to abandon");
+  }
+  if (proof.runKey !== runKey) {
+    throw new RunnerError("state", "run turn proof does not describe this run");
+  }
+  const phase = readPhase(runDir);
+  let eligible = false;
+  if (phase === null) {
+    eligible = true;
+  } else if (
+    phase.phase === "executor-invoke" &&
+    phase.runKey === runKey &&
+    phase.nonce === proof.nonce
+  ) {
+    eligible = true;
+  }
+  if (!eligible) {
+    if (phase === null) {
+      throw new RunnerError("state", "run phase is not eligible for abandon");
+    }
+    throw new RunnerError("state", `run phase ${phase.phase} is not eligible for abandon`);
+  }
+  const existingResult = readExecutorResultIfPresent(runDir, state.identity.task);
+  if (existingResult !== null) {
+    throw new RunnerError("state", "run has an executor result; refusing to abandon");
+  }
+  const owned = resolveOwnedTurn(gitDir, runKey, state);
+  if (owned === null && record === null) {
+    throw new RunnerError(
+      "state",
+      "run turn directory ownership could not be verified; refusing to abandon",
+    );
+  }
+  const attestationSha256 = createHash("sha256").update(attestation, "utf8").digest("hex");
+  ensureAbandonRecord(gitDir, runKey, attestationSha256);
+  await barrierPoint("after-abandon-record");
+  if (owned !== null) removeOwnedTurn(repo, owned);
+  rmSync(runDir, { recursive: true, force: true });
+  return {
+    status: "interrupted",
+    runKey,
+    base: state.identity.base,
+    task: state.identity.task,
+    cause: ABANDON_CAUSE,
+  };
 }
 
 export async function runCard(options: RunOptions): Promise<RunResult> {
@@ -638,6 +983,13 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   const key = digest.slice(0, 24);
   const gitDir = realpathSync(resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"]).trim()));
   const runDir = join(gitDir, "patrol", "runs", key);
+  if (
+    existsSync(abandonedRecordPath(gitDir, key)) &&
+    existsSync(runDir) &&
+    !existsSync(join(runDir, "state.json"))
+  ) {
+    throw new RunnerError("state", "run abandonment is incomplete; finish patrol abandon");
+  }
 
   const existing = readState(runDir);
   if (existing !== null) {
@@ -656,6 +1008,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       return successFromState(repo, runDir, existing, task, true);
     if (existing.status === "reviewed") {
       discardPhaseEvidence(runDir);
+      discardExecutorResult(runDir);
       try {
         cleanupTurnResources(repo, gitDir, key, { workspace: null, workRoot: null });
       } catch {
@@ -669,6 +1022,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     }
     if (existing.status === "prepared" || existing.status === "running") {
       const reconciled = await reconcile(repo, gitDir, runDir, key, existing);
+      if (reconciled.status === "reviewed") return reviewedFromState(reconciled, task, true);
       return interruptedFromState(runDir, reconciled, task);
     }
     throw new RunnerError("state", "run state is invalid");
@@ -692,7 +1046,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     result: null,
   };
   writeState(runDir, state);
-  const cancel = executorKind === "fake" ? createCancelSignal() : inertCancelSignal();
+  const cancel = createCancelSignal();
   let terminal = false;
   try {
     const turn = acquireTurnDir(gitDir, key);
@@ -720,26 +1074,54 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
         promptTemplate: externalConfig.promptTemplate,
         exampleText: externalConfig.exampleText,
       });
-      const output = await adapter.execute({
-        workspace,
-        task,
-        brief: card.brief,
-        allow: card.allow,
-      });
+      let rawOutput: unknown;
+      try {
+        const output = await adapter.execute({
+          workspace,
+          task,
+          brief: card.brief,
+          allow: card.allow,
+          signal: cancel.signal,
+        });
+        rawOutput = output.result;
+      } catch (error) {
+        if (cancel.cancelled()) {
+          terminal = true;
+          cleanupTurnResources(repo, gitDir, key, state);
+          cleanupTempFiles(runDir);
+          state.status = "interrupted";
+          state.cause = EXTERNAL_CANCELLED_CAUSE;
+          state.controllerPid = null;
+          state.childPid = null;
+          state.workspace = null;
+          state.workRoot = null;
+          state.effect = null;
+          state.result = null;
+          writeState(runDir, state);
+          discardPhaseEvidence(runDir);
+          discardExecutorResult(runDir);
+          cancel.dispose();
+          return interruptedFromState(runDir, state, task);
+        }
+        throw error;
+      }
       let serialized: string;
       try {
-        serialized = JSON.stringify(output.result) ?? "";
+        serialized = JSON.stringify(rawOutput) ?? "";
       } catch {
         throw new RunnerError("result", "external result is not valid JSON");
       }
       if (serialized.includes(externalConfig.credential)) {
         throw new HarnessError("executor", "external response rejected");
       }
-      assertNoPlaceholders(serialized, "result");
-      const parsed = parseResult(task, output.result);
+      const parsed = parseExternalResult(task, rawOutput);
       if (JSON.stringify(parsed).includes(externalConfig.credential)) {
         throw new HarnessError("executor", "external response rejected");
       }
+      writeExecutorResult(runDir, parsed);
+      await barrierPoint("after-executor-result");
+      writePhase(runDir, { runKey: key, nonce, phase: "executor-responded" });
+      terminal = true;
       await barrierPoint("after-executor-response");
       state.status = "reviewed";
       state.cause = null;
@@ -750,8 +1132,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       state.effect = null;
       state.result = parsed;
       writeState(runDir, state);
-      terminal = true;
       discardPhaseEvidence(runDir);
+      discardExecutorResult(runDir);
       try {
         cleanupTurnResources(repo, gitDir, key, { workspace: null, workRoot: null });
       } catch {
@@ -904,6 +1286,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
         state.result = null;
         writeState(runDir, state);
         discardPhaseEvidence(runDir);
+        discardExecutorResult(runDir);
       } catch {
         terminal = true;
       }

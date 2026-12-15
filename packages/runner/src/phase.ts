@@ -15,12 +15,14 @@ export const TURN_PROOF_SCHEMA = "turn-proof/1";
 export const PHASE_SCHEMA = "phase/1";
 export const TURN_PROOF_FILE = "turn-proof.json";
 export const PHASE_FILE = "phase.json";
+export const EXECUTOR_RESULT_FILE = "executor-result.json";
 
 export const PHASES = [
   "worktree-pre",
   "worktree-invoke",
   "worktree-done",
   "executor-invoke",
+  "executor-responded",
   "spawn-attempted",
 ] as const;
 
@@ -136,6 +138,22 @@ export function readPhase(runDir: string): RunPhaseRecord | null {
     nonce: raw.nonce,
     phase: raw.phase as RunPhase,
   };
+}
+
+/** Publish the validated external executor result atomically before the responded phase/terminal state. */
+export function writeExecutorResult(runDir: string, result: unknown): void {
+  const target = join(runDir, EXECUTOR_RESULT_FILE);
+  const temporary = join(runDir, `.${EXECUTOR_RESULT_FILE}.${process.pid}.${Date.now()}.tmp`);
+  try {
+    writeFileSync(temporary, `${JSON.stringify(result, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    renameSync(temporary, target);
+  } catch {
+    rmSync(temporary, { force: true });
+    throw new RunnerError("state", "external executor result could not be published");
+  }
 }
 
 /** Both files live until the terminal state is persisted, so an interrupted cleanup can be retried. */
