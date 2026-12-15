@@ -19,6 +19,14 @@ import { barrierPoint } from "./barrier.ts";
 import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
+import {
+  newRunNonce,
+  readPhase,
+  readTurnProof,
+  removePhaseEvidence,
+  writePhase,
+  writeTurnProof,
+} from "./phase.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
 import { acquireTurnDir, resolveOwnedTurn, type TurnPaths } from "./turn-root.ts";
 
@@ -417,10 +425,33 @@ async function reconcile(
     throw new RunnerError("run", "run is already active");
   }
   if (state.status === "running" && state.childPid === null) {
-    throw new RunnerError(
-      "state",
-      "run is running without a recorded child PID; refusing to reconcile",
-    );
+    // Positive proof of a pre-spawn state only: the phase must be backed by the acquisition proof of this run.
+    const proof = readTurnProof(runDir);
+    const phase = readPhase(runDir);
+    if (proof === null || phase === null) {
+      throw new RunnerError(
+        "state",
+        "run is running without a recorded child PID and without run phase evidence; refusing to reconcile",
+      );
+    }
+    if (proof.runKey !== runKey || phase.runKey !== runKey) {
+      throw new RunnerError("state", "run phase evidence does not describe this run");
+    }
+    if (phase.nonce !== proof.nonce) {
+      throw new RunnerError("state", "run phase nonce does not match the run turn proof");
+    }
+    if (phase.phase === "worktree-invoke") {
+      throw new RunnerError(
+        "state",
+        "run phase is worktree-invoke: a worktree command may be in flight; refusing to reconcile",
+      );
+    }
+    if (phase.phase === "spawn-attempted") {
+      throw new RunnerError(
+        "state",
+        "run is running without a recorded child PID and its phase is spawn-attempted: a child may exist; refusing to reconcile",
+      );
+    }
   }
   const owned = resolveOwnedTurn(gitDir, runKey, state);
   if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
@@ -443,7 +474,11 @@ async function reconcile(
   state.workspace = null;
   state.workRoot = null;
   state.effect = effect;
+  // The cleanup is done; the terminal state is not written yet. The turn proof must still be here, so a second
+  // re-opening after a crash at this point can finish instead of refusing forever.
+  await barrierPoint("before-terminal-state");
   writeState(runDir, state);
+  removePhaseEvidence(runDir);
   return state;
 }
 
@@ -511,13 +546,20 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   let terminal = false;
   try {
     const turn = acquireTurnDir(gitDir, key);
+    const nonce = newRunNonce();
+    writeTurnProof(runDir, key, nonce);
     const workspace = turn.workspace;
     await barrierPoint("before-work-root");
     state.status = "running";
     state.workspace = workspace;
     state.workRoot = turn.turnDir;
     writeState(runDir, state);
+    writePhase(runDir, { runKey: key, nonce, phase: "worktree-pre" });
+    await barrierPoint("after-worktree-pre");
+    writePhase(runDir, { runKey: key, nonce, phase: "worktree-invoke" });
     git(repo, ["worktree", "add", "--detach", "--quiet", workspace, card.base], "base");
+    writePhase(runDir, { runKey: key, nonce, phase: "worktree-done" });
+    await barrierPoint("after-worktree-done");
     const controls = readFixtureControls(workspace);
     const turnPath = join(runDir, "turn.json");
     writeFileSync(
@@ -531,6 +573,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       }),
       "utf8",
     );
+    writePhase(runDir, { runKey: key, nonce, phase: "spawn-attempted" });
     const child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
       detached: true,
       stdio: "ignore",
@@ -557,6 +600,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       state.workRoot = null;
       state.effect = effectFromDisk(runDir);
       writeState(runDir, state);
+      removePhaseEvidence(runDir);
       terminal = true;
       cancel.dispose();
       return interruptedFromState(runDir, state, task);
@@ -634,6 +678,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     state.workspace = null;
     state.workRoot = null;
     writeState(runDir, state);
+    removePhaseEvidence(runDir);
     terminal = true;
     return successFromState(repo, runDir, state, task, false);
   } catch (error) {
@@ -650,6 +695,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
         state.workRoot = null;
         state.effect = effectFromDisk(runDir);
         writeState(runDir, state);
+        removePhaseEvidence(runDir);
       } catch {
         terminal = true;
       }

@@ -48,7 +48,11 @@ controller cancels it. A later invocation of the same card reconciles a hard-kil
 with a cause when the child PID was recorded, and also reconciles a run still in the `prepared` window before its
 turn directory path is persisted, using the stable turn root to remove only that run's owned turn directory. If the
 controller died after the spawn but before recording the child PID, reopening refuses with a state error and
-preserves the run state. A different card in the same repository has its own run key and can still run.
+preserves the run state. A run also reopens as `interrupted` when it left positive evidence that no child can exist
+yet: a create-only turn proof plus a write-ahead phase marker published before the worktree command, immediately
+before the spawn, and after the worktree command returned. A phase that says the worktree command may be in flight,
+or that the spawn was attempted, makes the reopening refuse and preserve everything, as does a run without that
+evidence. A different card in the same repository has its own run key and can still run.
 
 `patrol forge` publishes one completed run into a local bare repository, offline and without a credential: it reads
 the run state, the receipt and `evidence/1`, checks that the patch hash matches both and that the recorded commit is
