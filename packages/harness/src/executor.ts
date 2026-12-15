@@ -17,6 +17,8 @@ export interface TurnExecutorInput {
   task: TaskIdentity;
   brief: string;
   allow: readonly string[];
+  /** Controller cancellation signal; aborting it aborts the in-flight external call. */
+  signal?: AbortSignal | undefined;
 }
 
 export interface TurnExecutorOutput {
@@ -115,6 +117,9 @@ export class ExternalExecutorAdapter implements TurnExecutor {
     if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
       throw new HarnessError("executor", "external timeout must be a positive number");
     }
+    if (input.signal?.aborted) {
+      throw new HarnessError("executor", "external turn cancelled");
+    }
     const template = this.options.promptTemplate ?? loadReviewPromptTemplate();
     const exampleText = this.options.exampleText ?? loadCanonicalResultText();
     const prompt = renderPromptTemplate(
@@ -123,6 +128,18 @@ export class ExternalExecutorAdapter implements TurnExecutor {
       exampleText,
     );
     const controller = new AbortController();
+    const externalSignal = input.signal;
+    let cancelListener: (() => void) | undefined;
+    let cancel: Promise<never> | undefined;
+    if (externalSignal !== undefined) {
+      cancel = new Promise<never>((_, reject) => {
+        cancelListener = () => {
+          controller.abort();
+          reject(new HarnessError("executor", "external turn cancelled"));
+        };
+        externalSignal.addEventListener("abort", cancelListener, { once: true });
+      });
+    }
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<never>((_, reject) => {
       timer = setTimeout(() => {
@@ -131,13 +148,15 @@ export class ExternalExecutorAdapter implements TurnExecutor {
       }, timeoutMs);
     });
     try {
-      const response = await Promise.race([
+      const racers: Array<Promise<ExternalTransportResponse>> = [
         this.transport.send(
           { prompt, task: input.task, workspace: input.workspace },
           { signal: controller.signal, timeoutMs },
         ),
         timeout,
-      ]);
+      ];
+      if (cancel !== undefined) racers.push(cancel);
+      const response = await Promise.race(racers);
       if (typeof response !== "object" || response === null || !("result" in response)) {
         throw new HarnessError("executor", "external transport response is invalid");
       }
@@ -147,6 +166,9 @@ export class ExternalExecutorAdapter implements TurnExecutor {
       throw new HarnessError("executor", "external transport failed");
     } finally {
       if (timer !== undefined) clearTimeout(timer);
+      if (externalSignal !== undefined && cancelListener !== undefined) {
+        externalSignal.removeEventListener("abort", cancelListener);
+      }
     }
   }
 }

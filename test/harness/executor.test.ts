@@ -124,3 +124,47 @@ test("external adapter does not echo a transport error message containing a synt
   expect((error as HarnessError).code).toBe("executor");
   expect((error as Error).message).not.toContain(secret);
 });
+
+test("external adapter refuses to start the transport when the controller signal is already aborted", async () => {
+  const canonical = JSON.parse(loadCanonicalResultText()) as unknown;
+  const transport = new StubExternalTransport(canonical);
+  const adapter = new ExternalExecutorAdapter(transport, { timeoutMs: 1000 });
+  const controller = new AbortController();
+  controller.abort();
+  const error = await asyncError(adapter.execute({ ...input(), signal: controller.signal }));
+  expect(error).toBeInstanceOf(HarnessError);
+  expect((error as HarnessError).code).toBe("executor");
+  expect((error as Error).message).toContain("cancelled");
+  expect(transport.calls).toHaveLength(0);
+});
+
+test("external adapter aborts the in-flight transport when the controller signal aborts", async () => {
+  let started: (() => void) | undefined;
+  const startedPromise = new Promise<void>((resolve) => {
+    started = resolve;
+  });
+  let transportSignal: AbortSignal | undefined;
+  let observedAbort = false;
+  const hanging: ExternalExecutorTransport = {
+    name: "cancellable-hanging-stub",
+    send(_request, context) {
+      transportSignal = context.signal;
+      context.signal.addEventListener("abort", () => {
+        observedAbort = true;
+      });
+      started?.();
+      return new Promise<never>(() => undefined);
+    },
+  };
+  const adapter = new ExternalExecutorAdapter(hanging, { timeoutMs: 5000 });
+  const controller = new AbortController();
+  const running = asyncError(adapter.execute({ ...input(), signal: controller.signal }));
+  await startedPromise;
+  controller.abort();
+  const error = await running;
+  expect(error).toBeInstanceOf(HarnessError);
+  expect((error as HarnessError).code).toBe("executor");
+  expect((error as Error).message).toContain("cancelled");
+  expect(observedAbort).toBe(true);
+  expect(transportSignal?.aborted).toBe(true);
+});

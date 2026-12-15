@@ -16,7 +16,12 @@ written receipt.
 For the opt-in external executor, `PATROL_EXTERNAL_API_KEY` is read into controller memory and removed from the
 environment before Git or child commands. It is sent only in the HTTP `Authorization` header to a loopback URL;
 it never appears in argv, URLs, prompts, request bodies, turn directories, phase/proof records, state, results,
-error messages or logs. Transport errors use fixed messages and reject responses that echo the credential.
+error messages or logs. Transport errors use fixed messages and reject responses that echo the credential. Cancelling
+the local request does not prove the remote provider stopped; reopening never repeats the call.
+
+`patrol abandon` never signals a process and never uses `ps`. Its attestation text stays in argv and is hashed into
+the local `abandoned/1` audit record; the raw text, secrets and machine paths are not written to the record or
+printed.
 
 ## Reporting a vulnerability
 

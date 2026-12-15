@@ -33,7 +33,8 @@ This document describes the code and state that exist in this repository today.
   in-process external call, validation, cancellation, and reconciliation.
 - `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
 - `packages/runner/src/phase.ts` holds the recovery evidence for the window between taking the turn and recording
-  the child: the create-only `turn-proof/1` record and the atomic, write-ahead `phase/1` marker.
+  the child: the create-only `turn-proof/1` record, the atomic write-ahead `phase/1` marker, and the atomic
+  publication of the validated external `executor-result.json`.
 - `packages/runner/src/turn-root.ts` owns the stable per-repository turn root, publishes atomic owner evidence
   before acquiring resources, and verifies ownership before any cleanup.
 - `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and the forge and prints the outcome.
@@ -94,7 +95,8 @@ the same run by that key and never creates a second effect.
    (`{ schema, runKey, nonce, phase }`) is written atomically, write-ahead, before each step that can leave
    something behind: `worktree-pre` before the worktree is created, `worktree-invoke` immediately before the
    `git worktree add` call, `worktree-done` only after it returned successfully, `executor-invoke` immediately
-   before the external HTTP call, and `spawn-attempted` immediately before the fake child spawn. A phase write that
+   before the external HTTP call, `executor-responded` immediately after the validated result file is published and
+   before the terminal `reviewed` state, and `spawn-attempted` immediately before the fake child spawn. A phase write that
    does not succeed stops the step it precedes, and an older phase is never reused as authorisation for an
    operation already started.
 
@@ -104,7 +106,9 @@ the same run by that key and never creates a second effect.
    | `running`, `childPid` recorded | the P2 path, unchanged |
    | `running`, null `childPid`, phase `worktree-pre` or `worktree-done` | proves the Git command is not in flight, cleans its own worktree and turn directory with the ownership rules of O2.2a, writes `interrupted`, sends no signal |
    | `running`, null `childPid`, phase `worktree-invoke` | refuses with `error: state:` and preserves everything: a worktree command may be running |
-   | `running`, null `childPid`, phase `executor-invoke` | refuses with `error: state:` before ownership resolution, signaling or cleanup and preserves everything: an external HTTP call may be in flight and is never repeated |
+   | `running`, null `childPid`, phase `executor-invoke`, no valid `executor-result.json` | refuses with `error: state:` before ownership resolution, signaling or cleanup and preserves everything: an external HTTP call may be in flight and is never repeated |
+   | `running`, null `childPid`, phase `executor-invoke` or `executor-responded`, valid `executor-result.json` | validates the result with the same `result/1` parser, cleans ownership, writes `reviewed` with `result` and `effect: null`, discards the phase/proof and only then removes `executor-result.json`; zero HTTP |
+   | `running`, null `childPid`, phase `executor-responded`, missing or invalid `executor-result.json` | refuses with `error: state:` and preserves everything; zero HTTP |
    | `running`, null `childPid`, phase `spawn-attempted` | refuses with `error: state:` and preserves everything: a child may exist |
    | `running`, null `childPid`, no proof, no phase, unreadable or invalid JSON, or a run key/nonce that does not match the proof | refuses with `error: state:` and preserves everything |
 
@@ -142,12 +146,21 @@ or public-network client is implemented; only the loopback transport exists, wit
    placeholder, is not valid `result/1`, or exceeds the timeout (default 120000 ms, measured with `AbortSignal`).
    There is no retry on timeout, HTTP error or invalid result. A transport instance permits one POST per run and
    refuses a second attempt with the `limit` code.
-4. On a valid result, after the optional test barrier, the runner writes the terminal state `reviewed` with
-   `effect: null`, no PIDs or workspace paths, and the validated `result/1` payload in `state.result`. Only then
-   does it discard the phase/proof records and remove the owned turn directory. The command prints
-   `status: reviewed` with the result JSON. Reopening a `reviewed` run returns the stored result and makes zero HTTP
-   calls. A hard kill during `executor-invoke`, including after the response and before the terminal write, loses
-   the in-memory result and reopening refuses with `error: state:` without signaling, cleaning up or calling again.
+4. On a valid result, the runner validates it with the real `result/1` parser, publishes `executor-result.json`
+   atomically (temporary file plus rename), publishes the phase `executor-responded`, and only then writes the
+   terminal state `reviewed` with `effect: null`, no PIDs or workspace paths, and the validated payload in
+   `state.result`. Only after the terminal state is written does it discard the phase/proof, remove
+   `executor-result.json`, and remove the owned turn directory. The command prints `status: reviewed` with the
+   result JSON. Reopening a `reviewed` run returns the stored result and makes zero HTTP calls; any leftover
+   `executor-result.json`/phase after `reviewed` is inert and cleaned best-effort.
+   A hard kill after `executor-result.json` is valid — with phase still `executor-invoke` or already
+   `executor-responded` — completes to `reviewed` on reopening with zero HTTP calls. If the result file is absent or
+   invalid, reopening refuses with `error: state:` and preserves everything without a new POST. A SIGINT/SIGTERM
+   during the external POST aborts the adapter's controller through the controller `AbortSignal`, makes no retry,
+   cleans the owned turn resources, keeps the run directory, and writes `interrupted` with the exact cause
+   `cancelled while waiting external response` (ignoring transport error text); reopening that interrupted run makes
+   no HTTP call. After `executor-responded` is published, SIGINT/SIGTERM still completes to `reviewed`. Timeout
+   keeps the fixed cause `executor: external turn timed out`.
 5. Failures before the terminal state (phase publication, timeout, transport error, invalid response) follow the
    existing failure cleanup and persist `failed`; later invocations report the stored failure and do not call
    again. `receipt/1`, `evidence/1` and `result/1` contracts are unchanged.
@@ -158,7 +171,31 @@ forge credentials in child or Git environments. The credential stays in controll
 removed from the controller environment before child/Git calls, and is absent from argv, URLs, prompt, request
 body, turn directory, phase/proof records, state, result, receipt, error messages and test-stub output. The timeout
 bound plus `AbortSignal` limits the controller's wait; killing the controller or aborting the local request does not
-prove the remote provider stopped, so reopening never repeats the call.
+prove the remote provider stopped, so reopening never repeats the call. `ExternalExecutorAdapter` receives the
+controller's `AbortSignal` and aborts its internal request controller on cancellation and on timeout.
+
+## Operator-attested abandon
+
+`patrol abandon [--repo <dir>] --run <run-key> --attest <text>` releases one stuck `running` run only with a
+non-empty attestation flag (no default and no interactive prompt; the text stays in argv and is never printed). It
+never signals a process or uses `ps`; a live `controllerPid` detected by signal 0 refuses without writing or
+removing anything. It refuses without changing anything when the state is not `running`, `childPid` is not null, the
+turn proof is missing/invalid/of another run, the turn directory ownership fails, `executor-result.json` is valid or
+invalid, or the phase is anything other than absent (`phase/1` missing) or `executor-invoke` with the same run key
+and proof nonce. Other phases (`worktree-*`, `spawn-attempted`, `executor-responded`, unknown) and
+`prepared`/terminal states are refused.
+
+Before any removal it publishes the local audit record `<git-dir>/patrol/abandoned/<run-key>.json` with schema
+`abandoned/1` (`run`, `cause: "abandoned by operator"`, `at` ISO time, and `attestationSha256`; no raw attestation,
+secret or machine path) atomically and create-only, with fsync. It then removes the owned turn directory using the
+O2.2a ownership rules and removes the whole run directory (state, phase, proof and any result), without persisting
+`interrupted`. The command prints `status: interrupted` with `cause: abandoned by operator` (exit code 1, like an
+interrupted run); the record is audit only and does not lock the key. The next `patrol run` for the same card is a
+new attempt with a fresh turn proof nonce and a new transport instance (one POST), and never reads an old result; an
+in-flight old response is discarded. A crash after the durable record but before cleanup leaves the run directory:
+the next `patrol run` refuses with `error: state:` without creating a transport or writing `failed`, and a second
+`patrol abandon` with the flag completes the removal without HTTP. When the run directory is already gone and the
+record exists, the next `patrol run` is a new attempt and may POST.
 
 ## Files and effects
 
