@@ -4,11 +4,20 @@ import { RunnerError } from "./errors.ts";
 import { executeFakeTurn, readFixtureControls } from "./fake.ts";
 
 interface TurnConfig {
+  runDir: string;
   workspace: string;
   task: TaskIdentity;
   resultPath: string;
   errorPath: string;
   readyPath: string;
+  identityPath: string;
+}
+
+interface ChildIdentity {
+  schema: "child/1";
+  pid: number;
+  runDir: string;
+  token: string;
 }
 
 async function main(): Promise<void> {
@@ -16,6 +25,14 @@ async function main(): Promise<void> {
   if (configPath === undefined) throw new Error("missing turn config");
   const config = JSON.parse(readFileSync(configPath, "utf8")) as TurnConfig;
   try {
+    const token = process.env.PATROL_TURN_TOKEN ?? "";
+    const identity: ChildIdentity = {
+      schema: "child/1",
+      pid: process.pid,
+      runDir: config.runDir,
+      token,
+    };
+    writeFileSync(config.identityPath, `${JSON.stringify(identity, null, 2)}\n`, "utf8");
     const controls = readFixtureControls(config.workspace);
     if (controls.ignoreTerm) process.on("SIGTERM", () => undefined);
     writeFileSync(config.readyPath, "ready\n", "utf8");

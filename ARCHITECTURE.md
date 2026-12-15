@@ -37,11 +37,15 @@ The run state lives in the repository's Git metadata, outside the checkout and w
 (`prepared`, `running`, `completed`, `interrupted`, or `failed`), cause, controller PID, child PID, workspace paths,
 and effect metadata. State writes are atomic (temporary file plus rename).
 
-Turn directories live under the system temporary directory and are named `patrol-turn-<run-key>-<random>`, so the run
-key survives in the name even when the controller dies before persisting the path. `PATROL_BARRIER_DIR` is a test
-seam: with it set, the controller publishes `<name>.ready` at each lifecycle window and only waits when `<name>.hold`
-exists, which lets a test kill the controller deterministically inside that window. Without the variable it is a
-no-op.
+Turn directories live in a private root bound to this repository:
+`<system temp>/patrol-turn-<hash of the git directory>/<run-key>-<random>`. The run key comes from the card alone, so
+two checkouts of the same commit share it; the root and its `owner.json` record are what keep one checkout from ever
+discovering, or deleting, another checkout's turn directory. The owner record is verified whenever the root is
+reopened, and a root recorded for another repository is refused instead of reused.
+
+`PATROL_BARRIER_DIR` is a test seam that never leaves the directory the test names: the controller publishes
+`<name>.ready` at each lifecycle window, waits only when `<name>.hold` exists, resumes on `<name>.go`, and fails the
+run when `<name>.fail` appears. Without the variable it is a no-op.
 
 The identity is written as `prepared` before any turn or effect starts. A second invocation of the same card reopens
 the same run by that key and never creates a second effect.
@@ -49,8 +53,9 @@ the same run by that key and never creates a second effect.
 ## Lifecycle
 
 1. Validate the card and that the repository `HEAD` matches the card base.
-2. On a new run, write `prepared` with the identity, create a disposable Git worktree from the base, and write
-   `running` with the workspace paths and controller PID.
+2. On a new run, write `prepared` with the identity, create the turn directory under the repository's private
+   root, and write `running` with the workspace paths and controller PID. Only then create the disposable Git
+   worktree from the base.
 3. Start the fake executor as a detached child process in its own process group, record its PID, and wait for it.
 4. On success, read and validate `result/1`, stage the workspace change, check every changed path against the card
    allowlist, and compute the patch and receipt. Write the patch and the receipt into a temporary directory, assert
@@ -65,16 +70,21 @@ the same run by that key and never creates a second effect.
    `interrupted` with the cause, and leave no effect, local branch or evidence.
 6. On hard kill of the controller (SIGKILL), cleanup does not run. The next invocation of the same card finds
    `prepared` or `running` with a dead controller and reconciles every resource the run may have acquired before
-   recording it: a child process whose PID was never persisted is found by the run directory on its command line and
-   killed; the turn directory and the worktree are found from the recorded path **and** by the `patrol-turn-<run-key>-`
-   prefix, so a directory created before its path was written to `state.json` is removed too; a worktree whose
-   directory is gone is pruned from `.git/worktrees`. Temporary files are removed, any effect already written is
-   preserved, `interrupted` is written with the cause, and the run is reported. No local branch or evidence exists for
-   an interrupted run. Re-invoking an interrupted run reports the stored state without running the turn again.
+   recording it. A child is identified by a token derived from the run directory and carried in its environment: the
+   process table is only a prefilter, ownership is proven from that token at the moment of the signal, and a process
+   that cannot be enumerated or verified stops the recovery with an explicit error instead of writing `interrupted`
+   over a live child. The turn directory is found from the recorded path **and** by the run key inside the
+   repository's private root, so a directory created before its path reached `state.json` is removed too. A worktree
+   entry is removed only when Git has it registered at that exact path; no repository-wide prune runs, so an
+   unrelated stale entry stays untouched. Temporary files are removed, any effect already written is preserved,
+   `interrupted` is written with the cause, and the run is reported. No local branch or evidence exists for an
+   interrupted run. Re-invoking an interrupted run reports the stored state without running the turn again.
 
-A run with a distinct card key can still run in the same repository. Reconciliation only touches directories that
-carry the run's own key and child processes whose command line names the run's own directory, so a neighbouring run
-in the same repository is left alone.
+A run with a distinct card key can still run in the same repository. Reconciliation only touches turn directories
+inside this repository's private root that carry the run's own key, worktree entries registered at those paths, and
+processes that prove they carry the run's token, so a neighbouring run or checkout is left alone. A failure raised
+inside a lifecycle window (including the test barrier) releases the directory and the child already acquired before
+the run is marked `failed`.
 
 ## Files and effects
 

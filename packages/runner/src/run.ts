@@ -11,8 +11,7 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
 import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
 import { barrier } from "./barrier.ts";
@@ -20,6 +19,13 @@ import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
+import {
+  assertTurnRootOwner,
+  prepareTurnRoot,
+  TURN_ROOT_PREFIX,
+  type TurnRoot,
+  turnRootFor,
+} from "./turn-root.ts";
 
 export interface RunOptions {
   repo: string;
@@ -143,10 +149,40 @@ async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
   while (isProcessAlive(pid) && Date.now() < deadline) await sleep(25);
 }
 
-function cleanupWorkspace(repo: string, state: Pick<RunState, "workspace" | "workRoot">): void {
-  if (state.workRoot !== null && !basename(state.workRoot).startsWith("patrol-turn-")) {
+interface WorktreeEntry {
+  path: string;
+}
+
+function samePath(left: string, right: string): boolean {
+  return resolve(left) === resolve(right);
+}
+
+function registeredWorktrees(repo: string): WorktreeEntry[] {
+  return git(repo, ["worktree", "list", "--porcelain"])
+    .split("\n")
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => ({ path: line.slice("worktree ".length).trim() }));
+}
+
+/**
+ * Remove the worktree entry Git has registered for exactly `path`, and nothing else. A directory that is
+ * not registered is left to the caller; no repository-wide prune runs, so an unrelated stale entry stays.
+ */
+function removeRegisteredWorktree(repo: string, path: string): boolean {
+  const registered = registeredWorktrees(repo).some((entry) => samePath(entry.path, path));
+  if (!registered) return false;
+  git(repo, ["worktree", "remove", "--force", path], "workspace");
+  return true;
+}
+
+function assertTurnWorkRoot(workRoot: string): void {
+  if (!basename(dirname(resolve(workRoot))).startsWith(TURN_ROOT_PREFIX)) {
     throw new RunnerError("state", "run workspace path is invalid");
   }
+}
+
+function cleanupWorkspace(repo: string, state: Pick<RunState, "workspace" | "workRoot">): void {
+  if (state.workRoot !== null) assertTurnWorkRoot(state.workRoot);
   if (state.workspace !== null) {
     if (
       state.workRoot === null ||
@@ -154,51 +190,85 @@ function cleanupWorkspace(repo: string, state: Pick<RunState, "workspace" | "wor
     ) {
       throw new RunnerError("state", "run workspace path is invalid");
     }
-    try {
-      git(repo, ["worktree", "remove", "--force", state.workspace], "workspace");
-    } catch {
+    if (!removeRegisteredWorktree(repo, state.workspace)) {
       rmSync(state.workspace, { recursive: true, force: true });
     }
   }
   if (state.workRoot !== null) rmSync(state.workRoot, { recursive: true, force: true });
-  // A worktree whose directory is gone still has an administrative entry under .git/worktrees.
-  try {
-    git(repo, ["worktree", "prune"]);
-  } catch {
-    // Pruning is best-effort: the directory is already gone either way.
-  }
 }
 
 /**
- * Turn directories are named `patrol-turn-<run-key>-<random>`, so a run can find the directories it owns
- * even when the controller died before persisting their path.
+ * Turn directories live in the repository's private root and are named `<run-key>-<random>`, so a run finds
+ * the directories it owns even when the controller died before persisting the path, and never reaches into
+ * another repository's root or another run's key.
  */
-function turnDirPrefix(key: string): string {
-  return `patrol-turn-${key}-`;
-}
-
-function orphanTurnDirs(key: string, known: string | null): string[] {
-  const root = tmpdir();
-  if (!existsSync(root)) return [];
-  return readdirSync(root, { withFileTypes: true })
-    .filter((entry) => entry.isDirectory() && entry.name.startsWith(turnDirPrefix(key)))
-    .map((entry) => join(root, entry.name))
+function orphanTurnDirs(turnRoot: TurnRoot, key: string, known: string | null): string[] {
+  if (!existsSync(turnRoot.root)) return [];
+  assertTurnRootOwner(turnRoot);
+  return readdirSync(turnRoot.root, { withFileTypes: true })
+    .filter((entry) => entry.isDirectory() && entry.name.startsWith(`${key}-`))
+    .map((entry) => join(turnRoot.root, entry.name))
     .filter((path) => known === null || resolve(path) !== resolve(known));
 }
 
-function removeOrphanTurns(repo: string, key: string, known: string | null): void {
-  for (const dir of orphanTurnDirs(key, known)) {
-    try {
-      git(repo, ["worktree", "remove", "--force", dir]);
-    } catch {
-      // Not a worktree, or already removed: the directory removal below still applies.
-    }
+function removeOrphanTurns(
+  repo: string,
+  turnRoot: TurnRoot,
+  key: string,
+  known: string | null,
+): void {
+  for (const dir of orphanTurnDirs(turnRoot, key, known)) {
+    removeRegisteredWorktree(repo, join(dir, "workspace"));
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
-/** Child processes of a run carry the run directory on their command line, even without a persisted PID. */
-function runChildPids(runDir: string): number[] {
+const CHILD_TOKEN_ENV = "PATROL_TURN_TOKEN";
+
+/**
+ * Identity of one run's child process. The token is derived from the run directory, so it is reproducible
+ * on reopen, unique per run, and carried in the child's environment rather than inferred from `ps`.
+ */
+function turnToken(runDir: string): string {
+  return createHash("sha256")
+    .update(`patrol-turn/1\n${resolve(runDir)}`)
+    .digest("hex");
+}
+
+function processEnvironment(pid: number): string | null {
+  if (process.platform === "linux") {
+    try {
+      return readFileSync(`/proc/${pid}/environ`, "utf8");
+    } catch {
+      return null;
+    }
+  }
+  try {
+    return execFileSync("ps", ["-Eww", "-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ownership must be proven before any signal. An unreadable environment is an explicit failure: reconciling
+ * on a guess could leave a live child behind while reporting the run as interrupted.
+ */
+function ownsRunToken(pid: number, token: string): boolean {
+  const environment = processEnvironment(pid);
+  if (environment === null) {
+    throw new RunnerError("state", "run child process identity cannot be verified");
+  }
+  const separator = process.platform === "linux" ? "\\0" : "\\s";
+  const pattern = new RegExp(`(?:^|[${separator}])${CHILD_TOKEN_ENV}=${token}(?:$|[${separator}])`);
+  return pattern.test(environment);
+}
+
+/** Cheap prefilter from the process table; ownership is still decided by `ownsRunToken` at the time of use. */
+function candidateChildPids(runDir: string): number[] {
   let listing: string;
   try {
     listing = execFileSync("ps", ["-ww", "-eo", "pid=,command="], {
@@ -206,7 +276,7 @@ function runChildPids(runDir: string): number[] {
       stdio: ["ignore", "pipe", "pipe"],
     });
   } catch {
-    return [];
+    throw new RunnerError("state", "run child processes cannot be enumerated");
   }
   const pids: number[] = [];
   for (const line of listing.split("\n")) {
@@ -220,17 +290,33 @@ function runChildPids(runDir: string): number[] {
   return pids;
 }
 
-async function killOrphanChildren(runDir: string, handled: number | null): Promise<void> {
-  const pids = runChildPids(runDir).filter((pid) => pid !== handled);
-  for (const pid of pids) signalProcess(pid, "SIGKILL");
-  for (const pid of pids) await waitForDead(pid, 3000);
-  if (runChildPids(runDir).some((pid) => pid !== handled)) {
+function survivorPids(runDir: string, handled: number | null): number[] {
+  const token = turnToken(runDir);
+  return candidateChildPids(runDir).filter(
+    (pid) => pid !== handled && isProcessAlive(pid) && ownsRunToken(pid, token),
+  );
+}
+
+async function killRunChildren(runDir: string, handled: number | null): Promise<void> {
+  const token = turnToken(runDir);
+  for (const pid of candidateChildPids(runDir)) {
+    if (pid === handled || !isProcessAlive(pid) || !ownsRunToken(pid, token)) continue;
+    signalProcess(pid, "SIGKILL");
+    await waitForDead(pid, 3000);
+  }
+  if (survivorPids(runDir, handled).length > 0) {
     throw new RunnerError("state", "run child process survived SIGKILL");
   }
 }
 
 function cleanupTempFiles(runDir: string): void {
-  for (const name of ["turn.json", "result.json", "error.json", "child.ready"]) {
+  for (const name of [
+    "turn.json",
+    "result.json",
+    "error.json",
+    "child.ready",
+    "child.identity.json",
+  ]) {
     rmSync(join(runDir, name), { force: true });
   }
   if (!existsSync(runDir)) return;
@@ -241,18 +327,6 @@ function cleanupTempFiles(runDir: string): void {
     ) {
       rmSync(join(runDir, entry.name), { recursive: true, force: true });
     }
-  }
-}
-
-function ownsChildProcess(pid: number, runDir: string): boolean {
-  try {
-    const command = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    return command.includes("fake-child.ts") && command.includes(runDir);
-  } catch {
-    return false;
   }
 }
 
@@ -449,6 +523,7 @@ function failedState(error: unknown): Pick<RunState, "status" | "cause"> {
 
 async function reconcile(
   repo: string,
+  gitDir: string,
   runDir: string,
   state: RunState,
   key: string,
@@ -460,9 +535,10 @@ async function reconcile(
   ) {
     throw new RunnerError("run", "run is already active");
   }
+  const token = turnToken(runDir);
   if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
-    if (!ownsChildProcess(state.childPid, runDir)) {
-      throw new RunnerError("state", "run child process cannot be verified");
+    if (!ownsRunToken(state.childPid, token)) {
+      throw new RunnerError("state", "run child process identity does not match the run");
     }
     signalProcess(state.childPid, "SIGKILL");
     await waitForDead(state.childPid, 3000);
@@ -470,10 +546,10 @@ async function reconcile(
       throw new RunnerError("state", "run child process survived SIGKILL");
     }
   }
-  // A child spawned between the spawn and the persistence of its PID carries the run directory instead.
-  await killOrphanChildren(runDir, state.childPid);
+  // A child spawned between the spawn and the persistence of its PID still carries the run token.
+  await killRunChildren(runDir, state.childPid);
   cleanupWorkspace(repo, state);
-  removeOrphanTurns(repo, key, state.workRoot);
+  removeOrphanTurns(repo, turnRootFor(gitDir), key, state.workRoot);
   cleanupTempFiles(runDir);
   const effect = effectFromDisk(runDir);
   state.status = "interrupted";
@@ -529,7 +605,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       throw new RunnerError("failed", existing.cause ?? "run failed");
     }
     if (existing.status === "prepared" || existing.status === "running") {
-      const reconciled = await reconcile(repo, runDir, existing, key);
+      const reconciled = await reconcile(repo, gitDir, runDir, existing, key);
       return interruptedFromState(runDir, reconciled, task);
     }
     throw new RunnerError("state", "run state is invalid");
@@ -548,15 +624,21 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   };
   writeState(runDir, state);
   const cancel = createCancelSignal();
-  const workRoot = mkdtempSync(join(tmpdir(), turnDirPrefix(key)));
-  barrier("after-workroot");
-  const workspace = join(workRoot, "workspace");
+  const turnRoot = turnRootFor(gitDir);
+  let workRoot: string | null = null;
+  let spawnedPid: number | null = null;
   let worktreeAdded = false;
   let terminal = false;
   try {
+    // Acquisition happens inside the rollback scope: a failure anywhere below, including the test barrier,
+    // releases the directory it already created and the child it already started.
+    prepareTurnRoot(turnRoot);
+    workRoot = mkdtempSync(join(turnRoot.root, `${key}-`));
+    const workspace = join(workRoot, "workspace");
     state.status = "running";
     state.workspace = workspace;
     state.workRoot = workRoot;
+    barrier("after-workroot");
     writeState(runDir, state);
     git(repo, ["worktree", "add", "--detach", "--quiet", workspace, card.base], "base");
     worktreeAdded = true;
@@ -565,24 +647,29 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     writeFileSync(
       turnPath,
       JSON.stringify({
+        runDir,
         workspace,
         task,
         resultPath: join(runDir, "result.json"),
         errorPath: join(runDir, "error.json"),
         readyPath: join(runDir, "child.ready"),
+        identityPath: join(runDir, "child.identity.json"),
       }),
       "utf8",
     );
     const child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
       detached: true,
       stdio: "ignore",
+      env: { ...process.env, [CHILD_TOKEN_ENV]: turnToken(runDir) },
     });
-    const childPid = child.pid;
-    if (childPid === undefined) throw new RunnerError("result", "fake turn could not start");
+    spawnedPid = child.pid ?? null;
+    if (spawnedPid === null) throw new RunnerError("result", "fake turn could not start");
+    const childPid = spawnedPid;
+    const exitPromise = childExitPromise(child);
     barrier("after-spawn");
     state.childPid = childPid;
     writeState(runDir, state);
-    const exitPromise = childExitPromise(child);
+    barrier("after-child-pid");
     const winner = await Promise.race([
       exitPromise.then((exit) => ({ kind: "exit" as const, exit })),
       cancel.promise.then(() => ({ kind: "cancel" as const })),
@@ -681,6 +768,10 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     terminal = true;
     return successFromState(repo, runDir, state, task, false);
   } catch (error) {
+    if (spawnedPid !== null && isProcessAlive(spawnedPid)) {
+      signalProcess(spawnedPid, "SIGKILL");
+      await waitForDead(spawnedPid, 3000);
+    }
     if (!terminal) {
       try {
         cleanupWorkspace(repo, state);
@@ -703,6 +794,6 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   } finally {
     cancel.dispose();
     if (worktreeAdded) cleanupWorkspace(repo, state);
-    rmSync(workRoot, { recursive: true, force: true });
+    if (workRoot !== null) rmSync(workRoot, { recursive: true, force: true });
   }
 }
