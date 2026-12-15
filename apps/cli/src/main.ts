@@ -81,6 +81,9 @@ async function main(): Promise<void> {
         `score: ${outcome.score}`,
         `patch: ${outcome.patchPath}`,
         `receipt: ${outcome.receiptPath}`,
+        `branch: ${outcome.branch}`,
+        `commit: ${outcome.commit}`,
+        `evidence: ${outcome.evidencePath}`,
         "",
       ].join("\n"),
     );

@@ -298,7 +298,11 @@ test("a completed run persists its identity and a second invocation reuses the s
     expect(receipt.schema).toBe("receipt/1");
     expect(receipt.run).toBe(runKey);
     expect(receipt.patch.sha256).toBe(createHash("sha256").update(patch).digest("hex"));
-    expect(readdirSync(join(runDir, "effect")).sort()).toEqual(["change.patch", "receipt.json"]);
+    expect(readdirSync(join(runDir, "effect")).sort()).toEqual([
+      "change.patch",
+      "evidence.json",
+      "receipt.json",
+    ]);
     const patchMtime = statSync(patchPath).mtimeMs;
 
     sleepSync(60);
