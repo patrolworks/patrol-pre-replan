@@ -17,5 +17,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["test", "scripts"]
+  "include": ["apps", "packages", "test", "scripts"]
 }

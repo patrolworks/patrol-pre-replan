@@ -1,0 +1,20 @@
+# Security
+
+## Trust boundary
+
+`local-trusted` runs under the operator's user account. A disposable workspace provides no isolation
+from files or resources that account can access. Use this mode only with repositories and inputs you trust.
+
+## Secrets
+
+Keep secrets out of process arguments, logs, run receipts, fixtures, error messages, and commits. Redact
+receipts before writing them. Keep forge credentials outside the turn workspace and its process environment.
+
+Use a synthetic token in tests. Verify that it is absent from process arguments, captured output, and the
+written receipt.
+
+## Reporting a vulnerability
+
+Report vulnerabilities privately through
+[GitHub Security Advisories](https://github.com/patrolworks/patrol/security/advisories/new).
+Include the affected version or commit, the impact, and reproduction steps using synthetic data.
