@@ -416,6 +416,12 @@ async function reconcile(
   ) {
     throw new RunnerError("run", "run is already active");
   }
+  if (state.status === "running" && state.childPid === null) {
+    throw new RunnerError(
+      "state",
+      "run is running without a recorded child PID; refusing to reconcile",
+    );
+  }
   const owned = resolveOwnedTurn(gitDir, runKey, state);
   if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
     if (!ownsChildProcess(state.childPid, runDir)) {
@@ -531,6 +537,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     });
     const childPid = child.pid;
     if (childPid === undefined) throw new RunnerError("result", "fake turn could not start");
+    await barrierPoint("after-spawn-before-child-pid");
     state.childPid = childPid;
     writeState(runDir, state);
     const exitPromise = childExitPromise(child);

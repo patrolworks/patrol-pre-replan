@@ -312,6 +312,7 @@ test("demo: hard kill before workRoot is recovered from the stable root with ano
     expect(prepared.workRoot).toBeNull();
     expect(prepared.workspace).toBeNull();
 
+    writeFileSync(join(barrierB, "after-spawn-before-child-pid.release"), "go\n");
     const runningB = startCli(
       ["run", "--repo", neighbour.repo, "--card", neighbour.card],
       barrierEnv(barrierB),
