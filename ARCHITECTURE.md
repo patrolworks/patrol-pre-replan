@@ -7,6 +7,8 @@ This document describes the code and state that exist in this repository today.
 - `packages/core/src/card.ts` parses the card front matter (`base`, `allow`) and brief.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
+- `packages/runner/src/barrier.ts` implements the deterministic test barrier, restricted to a private test-owned
+  directory with create-only markers.
 - `packages/runner/src/branch.ts` builds the deterministic commit that applies a run patch, creates the local branch
   create-only, and reads and writes the `evidence/1` file.
 - `packages/runner/src/errors.ts` defines `RunnerError`, the runner error type carrying a stable code.
@@ -16,6 +18,8 @@ This document describes the code and state that exist in this repository today.
 - `packages/runner/src/run.ts` owns a run: state, disposable workspace, child process, validation, cancellation, and
   reconciliation.
 - `packages/runner/src/state.ts` reads and writes the atomic `run/1` state file.
+- `packages/runner/src/turn-root.ts` owns the stable per-repository turn root, publishes atomic owner evidence
+  before acquiring resources, and verifies ownership before any cleanup.
 - `apps/cli/src/main.ts` is the `patrol` command. It only composes the runner and prints the outcome.
 
 ## Command and run identity
@@ -43,8 +47,10 @@ the same run by that key and never creates a second effect.
 ## Lifecycle
 
 1. Validate the card and that the repository `HEAD` matches the card base.
-2. On a new run, write `prepared` with the identity, create a disposable Git worktree from the base, and write
-   `running` with the workspace paths and controller PID.
+2. On a new run, write `prepared` with the identity, then acquire the private turn directory
+   `<git-dir>/patrol/turns/<run-key>` and publish its `owner.json` (`turn-owner/1`: run key, canonical Git
+   directory, and turn root) atomically before acquiring any resource. Write `running` with the workspace paths
+   and controller PID, then create a disposable Git worktree from the base at `<turn-dir>/workspace`.
 3. Start the fake executor as a detached child process in its own process group, record its PID, and wait for it.
 4. On success, read and validate `result/1`, stage the workspace change, check every changed path against the card
    allowlist, and compute the patch and receipt. Write the patch and the receipt into a temporary directory, assert
@@ -55,13 +61,18 @@ the same run by that key and never creates a second effect.
    `effect/evidence.json` without rewriting them; it recreates a deleted branch create-only, and refuses a branch at
    another commit or a branch without evidence.
 5. On controlled cancellation (SIGTERM or SIGINT to the controller), send SIGTERM to the child process group, wait a
-   short grace period, and send SIGKILL if the child has not exited. Remove the worktree and temporary files, write
-   `interrupted` with the cause, and leave no effect, local branch or evidence.
+   short grace period, and send SIGKILL if the child has not exited. Remove the worktree and turn directory through
+   the ownership-verified cleanup and remove temporary files, write `interrupted` with the cause, and leave no
+   effect, local branch or evidence.
 6. On hard kill of the controller (SIGKILL), cleanup does not run. The next invocation of the same card finds
-   `prepared` or `running` with a dead controller, kills any surviving child process group, removes the recorded
-   worktree and temporary files, preserves any effect already written, writes `interrupted` with the cause, and
-   reports it. No local branch or evidence exists for an interrupted run. Re-invoking an interrupted run reports the
-   stored state without running the turn again.
+   `prepared` or `running` with a dead controller. It computes the same stable turn root from the Git directory,
+   inventories the root, and verifies the persisted state paths plus the run's owner evidence before touching any
+   path; missing or invalid evidence, or a symlinked root, entry or owner, is refused with an explicit `state` error
+   and nothing is removed. It then kills any surviving child process group, removes only the exact worktree entry
+   at `<turn-dir>/workspace` and the owned turn directory (never a repository-wide prune), removes temporary files,
+   preserves any effect already written, writes `interrupted` with the cause, and reports it. No local branch or
+   evidence exists for an interrupted run. Re-invoking an interrupted run reports the stored state without running
+   the turn again.
 
 A run with a distinct card key can still run in the same repository.
 
@@ -87,7 +98,9 @@ it; an existing branch without its evidence is refused with a `state` error.
 State is file-based. One controller owns a run key at a time; stale runs are reconciled before any new work for that
 key, so no database is needed. SQLite is not present.
 
-The workspace is a disposable Git worktree under a temporary directory and receives no forge credentials. See
+The workspace is a disposable Git worktree inside the repository's Git metadata at
+`<git-dir>/patrol/turns/<run-key>/workspace` and receives no forge credentials. The turn root is stable between
+invocations and independent of `TMPDIR`; cleanup trusts only owner evidence verified before removal. See
 [SECURITY.md](SECURITY.md) for the trust boundary and secret rules.
 
 Not present yet: forge integration, pull requests, extensions, parallel runs, API, UI, and paid model calls.

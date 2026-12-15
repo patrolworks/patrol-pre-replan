@@ -2,23 +2,25 @@ import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
-  mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { tmpdir } from "node:os";
-import { basename, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
 import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
+import { barrierPoint } from "./barrier.ts";
 import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
+import { acquireTurnDir, resolveOwnedTurn, type TurnPaths } from "./turn-root.ts";
 
 export interface RunOptions {
   repo: string;
@@ -142,24 +144,44 @@ async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
   while (isProcessAlive(pid) && Date.now() < deadline) await sleep(25);
 }
 
-function cleanupWorkspace(repo: string, state: Pick<RunState, "workspace" | "workRoot">): void {
-  if (state.workRoot !== null && !basename(state.workRoot).startsWith("patrol-turn-")) {
-    throw new RunnerError("state", "run workspace path is invalid");
+function isRegisteredWorktree(repo: string, workspace: string): boolean {
+  return git(repo, ["worktree", "list", "--porcelain"])
+    .split("\n")
+    .some((line) => line === `worktree ${workspace}`);
+}
+
+function removeOwnedTurn(repo: string, paths: TurnPaths): void {
+  let workspaceStat: ReturnType<typeof lstatSync> | null = null;
+  try {
+    workspaceStat = lstatSync(paths.workspace);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new RunnerError("state", "run workspace path cannot be inspected");
+    }
   }
-  if (state.workspace !== null) {
-    if (
-      state.workRoot === null ||
-      resolve(state.workspace) !== join(resolve(state.workRoot), "workspace")
-    ) {
+  if (workspaceStat !== null) {
+    if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory()) {
       throw new RunnerError("state", "run workspace path is invalid");
     }
-    try {
-      git(repo, ["worktree", "remove", "--force", state.workspace], "workspace");
-    } catch {
-      rmSync(state.workspace, { recursive: true, force: true });
+    if (isRegisteredWorktree(repo, paths.workspace)) {
+      try {
+        git(repo, ["worktree", "remove", "--force", paths.workspace], "workspace");
+      } catch {
+        rmSync(paths.workspace, { recursive: true, force: true });
+      }
     }
   }
-  if (state.workRoot !== null) rmSync(state.workRoot, { recursive: true, force: true });
+  rmSync(paths.turnDir, { recursive: true, force: true });
+}
+
+function cleanupTurnResources(
+  repo: string,
+  gitDir: string,
+  runKey: string,
+  state: Pick<RunState, "workspace" | "workRoot">,
+): void {
+  const owned = resolveOwnedTurn(gitDir, runKey, state);
+  if (owned !== null) removeOwnedTurn(repo, owned);
 }
 
 function cleanupTempFiles(runDir: string): void {
@@ -380,7 +402,13 @@ function failedState(error: unknown): Pick<RunState, "status" | "cause"> {
   return { status: "failed", cause: "failed: unexpected failure" };
 }
 
-async function reconcile(repo: string, runDir: string, state: RunState): Promise<RunState> {
+async function reconcile(
+  repo: string,
+  gitDir: string,
+  runDir: string,
+  runKey: string,
+  state: RunState,
+): Promise<RunState> {
   if (
     state.controllerPid !== null &&
     state.controllerPid !== process.pid &&
@@ -388,6 +416,7 @@ async function reconcile(repo: string, runDir: string, state: RunState): Promise
   ) {
     throw new RunnerError("run", "run is already active");
   }
+  const owned = resolveOwnedTurn(gitDir, runKey, state);
   if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
     if (!ownsChildProcess(state.childPid, runDir)) {
       throw new RunnerError("state", "run child process cannot be verified");
@@ -398,7 +427,7 @@ async function reconcile(repo: string, runDir: string, state: RunState): Promise
       throw new RunnerError("state", "run child process survived SIGKILL");
     }
   }
-  cleanupWorkspace(repo, state);
+  if (owned !== null) removeOwnedTurn(repo, owned);
   cleanupTempFiles(runDir);
   const effect = effectFromDisk(runDir);
   state.status = "interrupted";
@@ -431,7 +460,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   const task = taskIdentity(card);
   const digest = cardDigest(card);
   const key = digest.slice(0, 24);
-  const gitDir = resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"]).trim());
+  const gitDir = realpathSync(resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"]).trim()));
   const runDir = join(gitDir, "patrol", "runs", key);
 
   const existing = readState(runDir);
@@ -454,7 +483,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       throw new RunnerError("failed", existing.cause ?? "run failed");
     }
     if (existing.status === "prepared" || existing.status === "running") {
-      const reconciled = await reconcile(repo, runDir, existing);
+      const reconciled = await reconcile(repo, gitDir, runDir, key, existing);
       return interruptedFromState(runDir, reconciled, task);
     }
     throw new RunnerError("state", "run state is invalid");
@@ -473,17 +502,16 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   };
   writeState(runDir, state);
   const cancel = createCancelSignal();
-  const workRoot = mkdtempSync(join(tmpdir(), "patrol-turn-"));
-  const workspace = join(workRoot, "workspace");
-  let worktreeAdded = false;
   let terminal = false;
   try {
+    const turn = acquireTurnDir(gitDir, key);
+    const workspace = turn.workspace;
+    await barrierPoint("before-work-root");
     state.status = "running";
     state.workspace = workspace;
-    state.workRoot = workRoot;
+    state.workRoot = turn.turnDir;
     writeState(runDir, state);
     git(repo, ["worktree", "add", "--detach", "--quiet", workspace, card.base], "base");
-    worktreeAdded = true;
     const controls = readFixtureControls(workspace);
     const turnPath = join(runDir, "turn.json");
     writeFileSync(
@@ -512,8 +540,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     ]);
     if (winner.kind === "cancel" || cancel.cancelled()) {
       const cause = await cancelChild(childPid, exitPromise);
-      cleanupWorkspace(repo, state);
-      worktreeAdded = false;
+      cleanupTurnResources(repo, gitDir, key, state);
       cleanupTempFiles(runDir);
       state.status = "interrupted";
       state.cause = cause;
@@ -591,8 +618,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     };
     writeState(runDir, state);
     if (controls.holdAfterEffectMs > 0) await sleep(controls.holdAfterEffectMs);
-    cleanupWorkspace(repo, state);
-    worktreeAdded = false;
+    cleanupTurnResources(repo, gitDir, key, state);
     cleanupTempFiles(runDir);
     state.status = "completed";
     state.cause = null;
@@ -606,8 +632,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   } catch (error) {
     if (!terminal) {
       try {
-        cleanupWorkspace(repo, state);
-        worktreeAdded = false;
+        cleanupTurnResources(repo, gitDir, key, state);
         cleanupTempFiles(runDir);
         const failure = failedState(error);
         state.status = failure.status;
@@ -625,7 +650,5 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     throw error;
   } finally {
     cancel.dispose();
-    if (worktreeAdded) cleanupWorkspace(repo, state);
-    rmSync(workRoot, { recursive: true, force: true });
   }
 }
