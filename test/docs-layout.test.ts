@@ -10,6 +10,7 @@ const repoRoot = resolve(import.meta.dir, "..");
 const ROOT_DOCS = ["AGENTS.md", "README.md"];
 const DOCS_DIRECTORY = "docs";
 const DOC_MOVED_FROM_ROOT = ["ARCHITECTURE.md", "SECURITY.md"];
+const DOCS_FILES = ["ARCHITECTURE.md", "PLUGINS.md", "SECURITY.md"];
 
 function rootMarkdownFiles(): string[] {
   return readdirSync(repoRoot, { withFileTypes: true })
@@ -67,7 +68,7 @@ describe("documentation layout", () => {
       expect(existsSync(join(repoRoot, name))).toBe(false);
     }
     expect(markdownFilesIn(DOCS_DIRECTORY)).toEqual(
-      DOC_MOVED_FROM_ROOT.map((name) => join(DOCS_DIRECTORY, name)).sort(),
+      DOCS_FILES.map((name) => join(DOCS_DIRECTORY, name)).sort(),
     );
   });
 
@@ -82,20 +83,22 @@ describe("documentation layout", () => {
     }
   });
 
-  test("the root documents link to the documents that moved", () => {
+  test("the root documents link to every long-form document in docs/", () => {
     const targets = ROOT_DOCS.flatMap((source) => relativeLinks(source)).map((link) =>
       relative(repoRoot, resolvedTarget(link)),
     );
-    for (const name of DOC_MOVED_FROM_ROOT) {
+    for (const name of DOCS_FILES) {
       expect(targets).toContain(join(DOCS_DIRECTORY, name));
     }
   });
 
-  test("every relative link inside docs/ resolves", () => {
+  test("every relative link inside docs/ resolves inside the repository", () => {
     for (const source of markdownFilesIn(DOCS_DIRECTORY)) {
       for (const link of relativeLinks(source)) {
+        const target = resolvedTarget(link);
         expect(isAbsolute(link.target)).toBe(false);
-        expect(existsSync(resolvedTarget(link))).toBe(true);
+        expect(relative(repoRoot, target).startsWith("..")).toBe(false);
+        expect(existsSync(target)).toBe(true);
       }
     }
   });

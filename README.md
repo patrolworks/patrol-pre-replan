@@ -92,6 +92,7 @@ are all refused with a reason before the destination is touched.
 
 - [AGENTS.md](AGENTS.md) — workflow, review rules, and scope limits
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — implemented layout, run lifecycle, state, and effects
+- [docs/PLUGINS.md](docs/PLUGINS.md) — Agent Plugins package with the Patrol persona skills
 - [docs/SECURITY.md](docs/SECURITY.md) — trust boundary and secret handling
 
 ## License
