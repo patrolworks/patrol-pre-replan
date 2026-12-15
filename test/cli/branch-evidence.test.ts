@@ -1,6 +1,14 @@
 import { expect, test } from "bun:test";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { type ChildProcess, spawn, spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -42,7 +50,7 @@ interface Fixture {
   cleanup: () => void;
 }
 
-function makeFixture(): Fixture {
+function makeFixture(options: { fake?: unknown } = {}): Fixture {
   const root = mkdtempSync(join(tmpdir(), "patrol-branch-"));
   const repo = join(root, "repo");
   mkdirSync(repo);
@@ -50,6 +58,14 @@ function makeFixture(): Fixture {
   mustGit(repo, ["config", "user.name", "Patrol Test"]);
   mustGit(repo, ["config", "user.email", "patrol-test@example.invalid"]);
   writeFileSync(join(repo, "README.md"), "# Fixture\n", "utf8");
+  if (options.fake !== undefined) {
+    mkdirSync(join(repo, ".patrol"));
+    writeFileSync(
+      join(repo, ".patrol", "fake.json"),
+      `${JSON.stringify(options.fake, null, 2)}\n`,
+      "utf8",
+    );
+  }
   mustGit(repo, ["add", "-A"]);
   mustGit(repo, ["commit", "-q", "-m", "fixture base"]);
   const base = mustGit(repo, ["rev-parse", "HEAD"]).trim();
@@ -203,6 +219,178 @@ test("a local branch already pointing at another commit is never moved", () => {
     expect(second.stdout).toBe("");
     expect(second.stderr).toContain("error: branch:");
     expect(mustGit(fixture.repo, ["rev-parse", branch]).trim()).toBe(fixture.base);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+interface StateView {
+  status: string;
+  effect: unknown;
+}
+
+function branchExists(repo: string, branch: string): boolean {
+  return git(repo, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`]).status === 0;
+}
+
+function startCli(args: string[]): { child: ChildProcess; done: Promise<void> } {
+  const child = spawn("bun", [cliPath, ...args], {
+    cwd: repoRoot,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  const done = new Promise<void>((resolveDone) => {
+    child.once("close", () => resolveDone());
+  });
+  return { child, done };
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function timingSafeKill(controller: ChildProcess): void {
+  if (controller.pid !== undefined) {
+    try {
+      process.kill(controller.pid, "SIGKILL");
+    } catch {
+      return;
+    }
+  }
+}
+
+test("hard kill in the hold window reopens interrupted with no branch and no evidence", async () => {
+  const fixture = makeFixture({ fake: { holdAfterEffectMs: 5000 } });
+  let controller: ChildProcess | undefined;
+  try {
+    const beforeBranches = branchCount(fixture.repo);
+    const running = startCli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    controller = running.child;
+    const runsRoot = join(fixture.repo, ".git", "patrol", "runs");
+    const deadline = Date.now() + 8000;
+    let runKey = "";
+    while (Date.now() < deadline) {
+      if (existsSync(runsRoot)) {
+        const entries = readdirSync(runsRoot);
+        if (entries.length === 1) {
+          const candidate = entries[0] as string;
+          const patch = join(runsRoot, candidate, "effect", "change.patch");
+          if (existsSync(patch)) {
+            runKey = candidate;
+            break;
+          }
+        }
+      }
+      await new Promise((resolveSleep) => setTimeout(resolveSleep, 25));
+    }
+    expect(runKey).not.toBe("");
+    const runDir = join(runsRoot, runKey);
+    const state = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as StateView;
+    expect(state.status).toBe("running");
+    expect(state.effect).not.toBeNull();
+    expect(branchExists(fixture.repo, `patrol/${runKey}`)).toBe(false);
+    expect(existsSync(join(runDir, "effect", "evidence.json"))).toBe(false);
+
+    timingSafeKill(running.child);
+    await running.done;
+    controller = undefined;
+
+    const reopened = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(reopened.status).toBe(1);
+    expect(field(reopened.stdout, "status")).toBe("interrupted");
+    expect(branchExists(fixture.repo, `patrol/${runKey}`)).toBe(false);
+    expect(existsSync(join(runDir, "effect", "evidence.json"))).toBe(false);
+    expect(existsSync(join(runDir, "effect", "change.patch"))).toBe(true);
+    expect(existsSync(join(runDir, "effect", "receipt.json"))).toBe(true);
+    expect(branchCount(fixture.repo)).toBe(beforeBranches);
+    const after = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as StateView;
+    expect(after.status).toBe("interrupted");
+  } finally {
+    if (controller !== undefined) timingSafeKill(controller);
+    fixture.cleanup();
+  }
+});
+
+test("a failed run before completion leaves no branch and no evidence", () => {
+  const fixture = makeFixture({ fake: { path: "outside.md" } });
+  try {
+    const beforeBranches = branchCount(fixture.repo);
+    const result = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("error: path:");
+    const runsRoot = join(fixture.repo, ".git", "patrol", "runs");
+    const runKey = readdirSync(runsRoot)[0] as string;
+    const runDir = join(runsRoot, runKey);
+    const state = JSON.parse(readFileSync(join(runDir, "state.json"), "utf8")) as StateView;
+    expect(state.status).toBe("failed");
+    expect(branchExists(fixture.repo, `patrol/${runKey}`)).toBe(false);
+    expect(existsSync(join(runDir, "effect", "evidence.json"))).toBe(false);
+    expect(branchCount(fixture.repo)).toBe(beforeBranches);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a branch moved after losing its evidence is refused instead of adopted", () => {
+  const fixture = makeFixture();
+  try {
+    const first = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(first.status).toBe(0);
+    const branch = field(first.stdout, "branch");
+    const evidencePath = field(first.stdout, "evidence");
+    rmSync(evidencePath);
+    mustGit(fixture.repo, ["update-ref", `refs/heads/${branch}`, fixture.base]);
+
+    const second = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(second.status).toBe(1);
+    expect(second.stdout).toBe("");
+    expect(second.stderr).toContain("error: branch:");
+    expect(mustGit(fixture.repo, ["rev-parse", branch]).trim()).toBe(fixture.base);
+    expect(existsSync(evidencePath)).toBe(false);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("an existing branch without evidence is refused with a state error", () => {
+  const fixture = makeFixture();
+  try {
+    const first = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(first.status).toBe(0);
+    const branch = field(first.stdout, "branch");
+    const commit = field(first.stdout, "commit");
+    const evidencePath = field(first.stdout, "evidence");
+    rmSync(evidencePath);
+
+    const second = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(second.status).toBe(1);
+    expect(second.stdout).toBe("");
+    expect(second.stderr).toContain("error: state:");
+    expect(mustGit(fixture.repo, ["rev-parse", branch]).trim()).toBe(commit);
+    expect(existsSync(evidencePath)).toBe(false);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a completed run still recreates its branch and evidence when both are missing", () => {
+  const fixture = makeFixture();
+  try {
+    const first = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(first.status).toBe(0);
+    const branch = field(first.stdout, "branch");
+    const commit = field(first.stdout, "commit");
+    const evidencePath = field(first.stdout, "evidence");
+    mustGit(fixture.repo, ["update-ref", "-d", `refs/heads/${branch}`]);
+    rmSync(evidencePath);
+    sleepSync(20);
+
+    const second = cli(["run", "--repo", fixture.repo, "--card", fixture.card]);
+    expect(second.status).toBe(0);
+    expect(field(second.stdout, "reused")).toBe("true");
+    expect(field(second.stdout, "branch")).toBe(branch);
+    expect(field(second.stdout, "commit")).toBe(commit);
+    expect(mustGit(fixture.repo, ["rev-parse", branch]).trim()).toBe(commit);
+    expect(existsSync(evidencePath)).toBe(true);
   } finally {
     fixture.cleanup();
   }

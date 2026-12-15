@@ -482,6 +482,10 @@ test("hard kill after the effect keeps the effect once and reopening the same ru
     const before = readState(runDir);
     childPid = before.childPid ?? undefined;
     expect(existsSync(before.workspace as string)).toBe(true);
+    expect(
+      git(fixture.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/patrol/${runKey}`]).status,
+    ).not.toBe(0);
+    expect(existsSync(join(runDir, "effect", "evidence.json"))).toBe(false);
     const patch = readFileSync(patchPath, "utf8");
     const receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as {
       run: string;
@@ -517,6 +521,10 @@ test("hard kill after the effect keeps the effect once and reopening the same ru
     expect(readFileSync(patchPath, "utf8")).toBe(patch);
     expect(countFiles(runsRoot(fixture), "change.patch")).toBe(1);
     expect(countFiles(runsRoot(fixture), "receipt.json")).toBe(1);
+    expect(
+      git(fixture.repo, ["rev-parse", "--verify", "--quiet", `refs/heads/patrol/${runKey}`]).status,
+    ).not.toBe(0);
+    expect(existsSync(join(runDir, "effect", "evidence.json"))).toBe(false);
 
     sleepSync(60);
     const again = runCliSync(["run", "--repo", fixture.repo, "--card", fixture.card]);

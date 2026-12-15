@@ -15,7 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
 import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
-import { ensureBranch, ensureExisting, makeEvidence, writeEvidence } from "./branch.ts";
+import { assertBranchAvailable, ensureExisting } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
@@ -577,8 +577,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       `${JSON.stringify(receipt, null, 2)}\n`,
       "utf8",
     );
-    const local = ensureBranch(repo, key, task.base, join(effectTemp, "change.patch"), patchSha256);
-    writeEvidence(effectTemp, makeEvidence(key, task.base, patchSha256, local.commit));
+    assertBranchAvailable(repo, key, task.base, join(effectTemp, "change.patch"), patchSha256);
     const effectDir = join(runDir, "effect");
     if (existsSync(effectDir)) {
       rmSync(effectTemp, { recursive: true, force: true });
