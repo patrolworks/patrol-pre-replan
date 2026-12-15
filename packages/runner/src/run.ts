@@ -15,6 +15,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
 import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
+import { ensureBranch, ensureExisting, makeEvidence, writeEvidence } from "./branch.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
@@ -36,6 +37,9 @@ export interface RunSuccess {
   patchPath: string;
   receiptPath: string;
   outputDir: string;
+  branch: string;
+  commit: string;
+  evidencePath: string;
 }
 
 export interface RunInterrupted {
@@ -310,6 +314,7 @@ function readReceiptFile(path: string): ReceiptFile {
 }
 
 function successFromState(
+  repo: string,
   runDir: string,
   state: RunState,
   task: TaskIdentity,
@@ -327,6 +332,7 @@ function successFromState(
   if (patchSha256 !== receipt.patch.sha256 || patchSha256 !== effect.patchSha256) {
     throw new RunnerError("state", "run effect does not match its receipt");
   }
+  const local = ensureExisting(repo, runDir, state.identity.key, task.base, patchPath, patchSha256);
   return {
     status: "ok",
     reused,
@@ -339,6 +345,9 @@ function successFromState(
     patchPath,
     receiptPath,
     outputDir: join(runDir, "effect"),
+    branch: local.branch,
+    commit: local.commit,
+    evidencePath: local.evidencePath,
   };
 }
 
@@ -438,7 +447,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     ) {
       throw new RunnerError("state", "run state identity does not match the card");
     }
-    if (existing.status === "completed") return successFromState(runDir, existing, task, true);
+    if (existing.status === "completed")
+      return successFromState(repo, runDir, existing, task, true);
     if (existing.status === "interrupted") return interruptedFromState(runDir, existing, task);
     if (existing.status === "failed") {
       throw new RunnerError("failed", existing.cause ?? "run failed");
@@ -567,6 +577,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       `${JSON.stringify(receipt, null, 2)}\n`,
       "utf8",
     );
+    const local = ensureBranch(repo, key, task.base, join(effectTemp, "change.patch"), patchSha256);
+    writeEvidence(effectTemp, makeEvidence(key, task.base, patchSha256, local.commit));
     const effectDir = join(runDir, "effect");
     if (existsSync(effectDir)) {
       rmSync(effectTemp, { recursive: true, force: true });
@@ -591,7 +603,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     state.workRoot = null;
     writeState(runDir, state);
     terminal = true;
-    return successFromState(runDir, state, task, false);
+    return successFromState(repo, runDir, state, task, false);
   } catch (error) {
     if (!terminal) {
       try {
