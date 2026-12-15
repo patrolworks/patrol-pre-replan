@@ -37,6 +37,12 @@ The run state lives in the repository's Git metadata, outside the checkout and w
 (`prepared`, `running`, `completed`, `interrupted`, or `failed`), cause, controller PID, child PID, workspace paths,
 and effect metadata. State writes are atomic (temporary file plus rename).
 
+Turn directories live under the system temporary directory and are named `patrol-turn-<run-key>-<random>`, so the run
+key survives in the name even when the controller dies before persisting the path. `PATROL_BARRIER_DIR` is a test
+seam: with it set, the controller publishes `<name>.ready` at each lifecycle window and only waits when `<name>.hold`
+exists, which lets a test kill the controller deterministically inside that window. Without the variable it is a
+no-op.
+
 The identity is written as `prepared` before any turn or effect starts. A second invocation of the same card reopens
 the same run by that key and never creates a second effect.
 
@@ -58,12 +64,17 @@ the same run by that key and never creates a second effect.
    short grace period, and send SIGKILL if the child has not exited. Remove the worktree and temporary files, write
    `interrupted` with the cause, and leave no effect, local branch or evidence.
 6. On hard kill of the controller (SIGKILL), cleanup does not run. The next invocation of the same card finds
-   `prepared` or `running` with a dead controller, kills any surviving child process group, removes the recorded
-   worktree and temporary files, preserves any effect already written, writes `interrupted` with the cause, and
-   reports it. No local branch or evidence exists for an interrupted run. Re-invoking an interrupted run reports the
-   stored state without running the turn again.
+   `prepared` or `running` with a dead controller and reconciles every resource the run may have acquired before
+   recording it: a child process whose PID was never persisted is found by the run directory on its command line and
+   killed; the turn directory and the worktree are found from the recorded path **and** by the `patrol-turn-<run-key>-`
+   prefix, so a directory created before its path was written to `state.json` is removed too; a worktree whose
+   directory is gone is pruned from `.git/worktrees`. Temporary files are removed, any effect already written is
+   preserved, `interrupted` is written with the cause, and the run is reported. No local branch or evidence exists for
+   an interrupted run. Re-invoking an interrupted run reports the stored state without running the turn again.
 
-A run with a distinct card key can still run in the same repository.
+A run with a distinct card key can still run in the same repository. Reconciliation only touches directories that
+carry the run's own key and child processes whose command line names the run's own directory, so a neighbouring run
+in the same repository is left alone.
 
 ## Files and effects
 
