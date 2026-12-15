@@ -43,7 +43,7 @@ function fail(code: string, message: string): never {
   exit(1);
 }
 
-function main(): void {
+async function main(): Promise<void> {
   const [command, ...rest] = argv.slice(2);
   if (command === "--help" || command === "-h") {
     stdout.write(`${USAGE}\n`);
@@ -52,15 +52,33 @@ function main(): void {
   if (command !== "run") usageError(command ? `unknown command: ${command}` : "missing command");
   const options = parseRunArgs(rest);
   try {
-    const outcome = runCard(options);
+    const outcome = await runCard(options);
+    if (outcome.status === "interrupted") {
+      const lines = [
+        "status: interrupted",
+        `run: ${outcome.runKey}`,
+        `base: ${outcome.base}`,
+        `task: ${outcome.task.id}`,
+        `cause: ${outcome.cause}`,
+      ];
+      if (outcome.patchPath !== null && outcome.receiptPath !== null) {
+        lines.push(`patch: ${outcome.patchPath}`, `receipt: ${outcome.receiptPath}`);
+      }
+      lines.push("");
+      stdout.write(lines.join("\n"));
+      process.exitCode = 1;
+      return;
+    }
     stdout.write(
       [
         "status: ok",
+        `reused: ${outcome.reused ? "true" : "false"}`,
+        `run: ${outcome.runKey}`,
         `base: ${outcome.base}`,
         `task: ${outcome.task.id}`,
-        `candidate: ${outcome.parsed.candidate}`,
-        `category: ${outcome.parsed.category}`,
-        `score: ${outcome.parsed.score}`,
+        `candidate: ${outcome.candidate}`,
+        `category: ${outcome.category}`,
+        `score: ${outcome.score}`,
         `patch: ${outcome.patchPath}`,
         `receipt: ${outcome.receiptPath}`,
         "",
@@ -78,4 +96,4 @@ function main(): void {
   }
 }
 
-main();
+await main();

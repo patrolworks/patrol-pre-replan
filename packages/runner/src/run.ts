@@ -1,26 +1,78 @@
-import { execFileSync } from "node:child_process";
+import { type ChildProcess, execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
 import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
-import { type ParsedResult, parseResult, type TaskIdentity } from "../../core/src/result.ts";
+import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
 import { RunnerError } from "./errors.ts";
-import { runFakeTurn } from "./fake.ts";
+import { readFixtureControls } from "./fake.ts";
+import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
 
 export interface RunOptions {
   repo: string;
   card: string;
 }
 
-export interface RunOutcome {
+export interface RunSuccess {
+  status: "ok";
+  reused: boolean;
+  runKey: string;
   base: string;
   task: TaskIdentity;
-  parsed: ParsedResult;
+  candidate: string;
+  category: string;
+  score: number;
   patchPath: string;
   receiptPath: string;
   outputDir: string;
 }
+
+export interface RunInterrupted {
+  status: "interrupted";
+  runKey: string;
+  base: string;
+  task: TaskIdentity;
+  cause: string;
+  patchPath: string | null;
+  receiptPath: string | null;
+}
+
+export type RunResult = RunSuccess | RunInterrupted;
+
+interface ReceiptFile {
+  schema: "receipt/1";
+  base: string;
+  candidate: string;
+  category: string;
+  score: number;
+  patch: { file: string; sha256: string };
+}
+
+interface ChildExit {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+}
+
+interface CancelSignal {
+  cancelled: () => boolean;
+  promise: Promise<"cancel">;
+  dispose: () => void;
+}
+
+const CANCEL_GRACE_MS = 400;
+const KILL_WAIT_MS = 2000;
+const CHILD_SCRIPT = join(import.meta.dir, "fake-child.ts");
 
 function git(cwd: string, args: string[], errorCode = "repo"): string {
   try {
@@ -47,7 +99,311 @@ function taskIdentity(card: Card): TaskIdentity {
   return { id: digest.slice(0, 16), base: card.base, candidate: "fake-1" };
 }
 
-export function runCard(options: RunOptions): RunOutcome {
+function cardDigest(card: Card): string {
+  return createHash("sha256")
+    .update(`patrol-card/1\n${card.base}\n${card.allow.join("\n")}\n---\n${card.brief}`)
+    .digest("hex");
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+}
+
+function isProcessAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+function signalProcess(pid: number, signal: NodeJS.Signals): void {
+  if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+  try {
+    if (process.platform === "win32") process.kill(pid, signal);
+    else process.kill(-pid, signal);
+  } catch {
+    try {
+      process.kill(pid, signal);
+    } catch {
+      return;
+    }
+  }
+}
+
+async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (isProcessAlive(pid) && Date.now() < deadline) await sleep(25);
+}
+
+function cleanupWorkspace(repo: string, state: Pick<RunState, "workspace" | "workRoot">): void {
+  if (state.workRoot !== null && !basename(state.workRoot).startsWith("patrol-turn-")) {
+    throw new RunnerError("state", "run workspace path is invalid");
+  }
+  if (state.workspace !== null) {
+    if (
+      state.workRoot === null ||
+      resolve(state.workspace) !== join(resolve(state.workRoot), "workspace")
+    ) {
+      throw new RunnerError("state", "run workspace path is invalid");
+    }
+    try {
+      git(repo, ["worktree", "remove", "--force", state.workspace], "workspace");
+    } catch {
+      rmSync(state.workspace, { recursive: true, force: true });
+    }
+  }
+  if (state.workRoot !== null) rmSync(state.workRoot, { recursive: true, force: true });
+}
+
+function cleanupTempFiles(runDir: string): void {
+  for (const name of ["turn.json", "result.json", "error.json", "child.ready"]) {
+    rmSync(join(runDir, name), { force: true });
+  }
+  if (!existsSync(runDir)) return;
+  for (const entry of readdirSync(runDir, { withFileTypes: true })) {
+    if (
+      entry.name.startsWith(".effect-") ||
+      (entry.name.startsWith("state.json.") && entry.name.endsWith(".tmp"))
+    ) {
+      rmSync(join(runDir, entry.name), { recursive: true, force: true });
+    }
+  }
+}
+
+function ownsChildProcess(pid: number, runDir: string): boolean {
+  try {
+    const command = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    }).trim();
+    return command.includes("fake-child.ts") && command.includes(runDir);
+  } catch {
+    return false;
+  }
+}
+
+function effectPath(runDir: string, relative: string): string {
+  return join(runDir, relative);
+}
+
+function effectFromDisk(runDir: string): RunEffect | null {
+  const directory = join(runDir, "effect");
+  const patchPath = join(directory, "change.patch");
+  const receiptPath = join(directory, "receipt.json");
+  if (!existsSync(patchPath) || !existsSync(receiptPath)) {
+    if (existsSync(directory)) rmSync(directory, { recursive: true, force: true });
+    return null;
+  }
+  const patchSha256 = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
+  return { patch: "effect/change.patch", receipt: "effect/receipt.json", patchSha256 };
+}
+
+function createCancelSignal(): CancelSignal {
+  let requested = false;
+  let resolveCancel: (() => void) | null = null;
+  const promise = new Promise<"cancel">((resolvePromise) => {
+    resolveCancel = () => resolvePromise("cancel");
+  });
+  const handler = (): void => {
+    requested = true;
+    resolveCancel?.();
+  };
+  process.on("SIGTERM", handler);
+  process.on("SIGINT", handler);
+  return {
+    cancelled: () => requested,
+    promise,
+    dispose: () => {
+      process.removeListener("SIGTERM", handler);
+      process.removeListener("SIGINT", handler);
+    },
+  };
+}
+
+function childExitPromise(child: ChildProcess): Promise<ChildExit> {
+  return new Promise<ChildExit>((resolveExit) => {
+    let settled = false;
+    const done = (code: number | null, signal: NodeJS.Signals | null): void => {
+      if (settled) return;
+      settled = true;
+      resolveExit({ code, signal });
+    };
+    child.once("exit", (code, signal) => done(code, signal));
+    child.once("error", () => done(null, null));
+  });
+}
+
+async function cancelChild(pid: number, exitPromise: Promise<ChildExit>): Promise<string> {
+  signalProcess(pid, "SIGTERM");
+  const first = await Promise.race([
+    exitPromise.then(() => "exited" as const),
+    sleep(CANCEL_GRACE_MS).then(() => "timeout" as const),
+  ]);
+  if (first === "exited") {
+    await waitForDead(pid, 1000);
+    if (isProcessAlive(pid))
+      throw new RunnerError("cancel", "child process did not exit after TERM");
+    return "cancelled: child terminated after TERM";
+  }
+  signalProcess(pid, "SIGKILL");
+  await Promise.race([exitPromise, sleep(KILL_WAIT_MS)]);
+  await waitForDead(pid, KILL_WAIT_MS);
+  if (isProcessAlive(pid)) throw new RunnerError("cancel", "child process survived SIGKILL");
+  return "cancelled: child ignored TERM and was killed";
+}
+
+function readChildError(runDir: string): { code: string; message: string } | null {
+  const file = join(runDir, "error.json");
+  if (!existsSync(file)) return null;
+  try {
+    const parsed: unknown = JSON.parse(readFileSync(file, "utf8"));
+    if (
+      typeof parsed === "object" &&
+      parsed !== null &&
+      typeof (parsed as Record<string, unknown>).code === "string" &&
+      typeof (parsed as Record<string, unknown>).message === "string"
+    ) {
+      const record = parsed as Record<string, unknown>;
+      return { code: record.code as string, message: record.message as string };
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function readReceiptFile(path: string): ReceiptFile {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(readFileSync(path, "utf8"));
+  } catch {
+    throw new RunnerError("state", "run receipt is unreadable");
+  }
+  if (
+    !isRecord(raw) ||
+    raw.schema !== "receipt/1" ||
+    typeof raw.base !== "string" ||
+    typeof raw.candidate !== "string" ||
+    typeof raw.category !== "string" ||
+    typeof raw.score !== "number" ||
+    !isRecord(raw.patch) ||
+    typeof raw.patch.file !== "string" ||
+    typeof raw.patch.sha256 !== "string"
+  ) {
+    throw new RunnerError("state", "run receipt is invalid");
+  }
+  return {
+    schema: "receipt/1",
+    base: raw.base,
+    candidate: raw.candidate,
+    category: raw.category,
+    score: raw.score,
+    patch: { file: raw.patch.file, sha256: raw.patch.sha256 },
+  };
+}
+
+function successFromState(
+  runDir: string,
+  state: RunState,
+  task: TaskIdentity,
+  reused: boolean,
+): RunSuccess {
+  const effect = state.effect;
+  if (effect === null) throw new RunnerError("state", "completed run is missing its effect");
+  const patchPath = effectPath(runDir, effect.patch);
+  const receiptPath = effectPath(runDir, effect.receipt);
+  if (!existsSync(patchPath) || !existsSync(receiptPath)) {
+    throw new RunnerError("state", "completed run is missing its effect");
+  }
+  const receipt = readReceiptFile(receiptPath);
+  const patchSha256 = createHash("sha256").update(readFileSync(patchPath)).digest("hex");
+  if (patchSha256 !== receipt.patch.sha256 || patchSha256 !== effect.patchSha256) {
+    throw new RunnerError("state", "run effect does not match its receipt");
+  }
+  return {
+    status: "ok",
+    reused,
+    runKey: state.identity.key,
+    base: task.base,
+    task,
+    candidate: receipt.candidate,
+    category: receipt.category,
+    score: receipt.score,
+    patchPath,
+    receiptPath,
+    outputDir: join(runDir, "effect"),
+  };
+}
+
+function interruptedFromState(runDir: string, state: RunState, task: TaskIdentity): RunInterrupted {
+  let patchPath: string | null = null;
+  let receiptPath: string | null = null;
+  if (state.effect !== null) {
+    const candidatePatch = effectPath(runDir, state.effect.patch);
+    const candidateReceipt = effectPath(runDir, state.effect.receipt);
+    if (existsSync(candidatePatch) && existsSync(candidateReceipt)) {
+      patchPath = candidatePatch;
+      receiptPath = candidateReceipt;
+    }
+  }
+  return {
+    status: "interrupted",
+    runKey: state.identity.key,
+    base: task.base,
+    task,
+    cause: state.cause ?? "interrupted",
+    patchPath,
+    receiptPath,
+  };
+}
+
+function failedState(error: unknown): Pick<RunState, "status" | "cause"> {
+  if (error instanceof RunnerError || error instanceof ResultError) {
+    return { status: "failed", cause: `${error.code}: ${error.message}` };
+  }
+  return { status: "failed", cause: "failed: unexpected failure" };
+}
+
+async function reconcile(repo: string, runDir: string, state: RunState): Promise<RunState> {
+  if (
+    state.controllerPid !== null &&
+    state.controllerPid !== process.pid &&
+    isProcessAlive(state.controllerPid)
+  ) {
+    throw new RunnerError("run", "run is already active");
+  }
+  if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
+    if (!ownsChildProcess(state.childPid, runDir)) {
+      throw new RunnerError("state", "run child process cannot be verified");
+    }
+    signalProcess(state.childPid, "SIGKILL");
+    await waitForDead(state.childPid, 3000);
+    if (isProcessAlive(state.childPid)) {
+      throw new RunnerError("state", "run child process survived SIGKILL");
+    }
+  }
+  cleanupWorkspace(repo, state);
+  cleanupTempFiles(runDir);
+  const effect = effectFromDisk(runDir);
+  state.status = "interrupted";
+  state.cause = "interrupted: controller died before completion";
+  state.controllerPid = null;
+  state.childPid = null;
+  state.workspace = null;
+  state.workRoot = null;
+  state.effect = effect;
+  writeState(runDir, state);
+  return state;
+}
+
+export async function runCard(options: RunOptions): Promise<RunResult> {
   const repo = resolve(options.repo);
   if (!existsSync(repo) || !statSync(repo).isDirectory()) {
     throw new RunnerError("repo", "repository directory does not exist");
@@ -64,14 +420,117 @@ export function runCard(options: RunOptions): RunOutcome {
     throw new RunnerError("base", `card base ${card.base} does not match repository HEAD ${head}`);
   }
   const task = taskIdentity(card);
+  const digest = cardDigest(card);
+  const key = digest.slice(0, 24);
+  const gitDir = resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"]).trim());
+  const runDir = join(gitDir, "patrol", "runs", key);
+
+  const existing = readState(runDir);
+  if (existing !== null) {
+    const identity = existing.identity;
+    if (
+      identity.key !== key ||
+      identity.cardDigest !== digest ||
+      identity.base !== task.base ||
+      identity.task.id !== task.id ||
+      identity.task.base !== task.base ||
+      identity.task.candidate !== task.candidate
+    ) {
+      throw new RunnerError("state", "run state identity does not match the card");
+    }
+    if (existing.status === "completed") return successFromState(runDir, existing, task, true);
+    if (existing.status === "interrupted") return interruptedFromState(runDir, existing, task);
+    if (existing.status === "failed") {
+      throw new RunnerError("failed", existing.cause ?? "run failed");
+    }
+    if (existing.status === "prepared" || existing.status === "running") {
+      const reconciled = await reconcile(repo, runDir, existing);
+      return interruptedFromState(runDir, reconciled, task);
+    }
+    throw new RunnerError("state", "run state is invalid");
+  }
+
+  const state: RunState = {
+    schema: "run/1",
+    identity: { key, task, base: task.base, cardDigest: digest },
+    status: "prepared",
+    cause: null,
+    controllerPid: process.pid,
+    childPid: null,
+    workspace: null,
+    workRoot: null,
+    effect: null,
+  };
+  writeState(runDir, state);
+  const cancel = createCancelSignal();
   const workRoot = mkdtempSync(join(tmpdir(), "patrol-turn-"));
   const workspace = join(workRoot, "workspace");
   let worktreeAdded = false;
+  let terminal = false;
   try {
+    state.status = "running";
+    state.workspace = workspace;
+    state.workRoot = workRoot;
+    writeState(runDir, state);
     git(repo, ["worktree", "add", "--detach", "--quiet", workspace, card.base], "base");
     worktreeAdded = true;
-    const turn = runFakeTurn({ workspace, task });
-    const parsed = parseResult(task, turn.result);
+    const controls = readFixtureControls(workspace);
+    const turnPath = join(runDir, "turn.json");
+    writeFileSync(
+      turnPath,
+      JSON.stringify({
+        workspace,
+        task,
+        resultPath: join(runDir, "result.json"),
+        errorPath: join(runDir, "error.json"),
+        readyPath: join(runDir, "child.ready"),
+      }),
+      "utf8",
+    );
+    const child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
+      detached: true,
+      stdio: "ignore",
+    });
+    const childPid = child.pid;
+    if (childPid === undefined) throw new RunnerError("result", "fake turn could not start");
+    state.childPid = childPid;
+    writeState(runDir, state);
+    const exitPromise = childExitPromise(child);
+    const winner = await Promise.race([
+      exitPromise.then((exit) => ({ kind: "exit" as const, exit })),
+      cancel.promise.then(() => ({ kind: "cancel" as const })),
+    ]);
+    if (winner.kind === "cancel" || cancel.cancelled()) {
+      const cause = await cancelChild(childPid, exitPromise);
+      cleanupWorkspace(repo, state);
+      worktreeAdded = false;
+      cleanupTempFiles(runDir);
+      state.status = "interrupted";
+      state.cause = cause;
+      state.controllerPid = null;
+      state.childPid = null;
+      state.workspace = null;
+      state.workRoot = null;
+      state.effect = effectFromDisk(runDir);
+      writeState(runDir, state);
+      terminal = true;
+      cancel.dispose();
+      return interruptedFromState(runDir, state, task);
+    }
+    cancel.dispose();
+    const exit = winner.exit;
+    if (exit.code !== 0) {
+      const childError = readChildError(runDir);
+      if (childError !== null) throw new RunnerError(childError.code, childError.message);
+      throw new RunnerError("result", "fake turn failed");
+    }
+    let rawResult: unknown;
+    try {
+      rawResult = JSON.parse(readFileSync(join(runDir, "result.json"), "utf8"));
+    } catch {
+      throw new RunnerError("result", "fake turn did not produce valid JSON");
+    }
+    const parsed = parseResult(task, rawResult);
     git(workspace, ["add", "-A"]);
     const changed = git(workspace, ["diff", "--cached", "--name-only", "-z"])
       .split("\u0000")
@@ -88,12 +547,10 @@ export function runCard(options: RunOptions): RunOutcome {
     if (patch.length === 0) {
       throw new RunnerError("result", "the fake turn produced an empty patch");
     }
-    const outputDir = mkdtempSync(join(tmpdir(), "patrol-run-"));
-    const patchPath = join(outputDir, "change.patch");
-    const receiptPath = join(outputDir, "receipt.json");
     const patchSha256 = createHash("sha256").update(patch).digest("hex");
     const receipt = {
       schema: "receipt/1",
+      run: key,
       task: task.id,
       base: task.base,
       candidate: parsed.candidate,
@@ -102,24 +559,62 @@ export function runCard(options: RunOptions): RunOutcome {
       findings: parsed.findings.length,
       patch: { file: "change.patch", sha256: patchSha256 },
     };
-    writeFileSync(patchPath, patch, "utf8");
-    writeFileSync(receiptPath, `${JSON.stringify(receipt, null, 2)}\n`, "utf8");
-    return {
-      base: task.base,
-      task,
-      parsed,
-      patchPath,
-      receiptPath,
-      outputDir,
+    const effectTemp = join(runDir, `.effect-${process.pid}-${Date.now()}`);
+    mkdirSync(effectTemp, { recursive: true, mode: 0o700 });
+    writeFileSync(join(effectTemp, "change.patch"), patch, "utf8");
+    writeFileSync(
+      join(effectTemp, "receipt.json"),
+      `${JSON.stringify(receipt, null, 2)}\n`,
+      "utf8",
+    );
+    const effectDir = join(runDir, "effect");
+    if (existsSync(effectDir)) {
+      rmSync(effectTemp, { recursive: true, force: true });
+      throw new RunnerError("state", "run effect already exists");
+    }
+    renameSync(effectTemp, effectDir);
+    state.effect = {
+      patch: "effect/change.patch",
+      receipt: "effect/receipt.json",
+      patchSha256,
     };
-  } finally {
-    if (worktreeAdded) {
+    writeState(runDir, state);
+    if (controls.holdAfterEffectMs > 0) await sleep(controls.holdAfterEffectMs);
+    cleanupWorkspace(repo, state);
+    worktreeAdded = false;
+    cleanupTempFiles(runDir);
+    state.status = "completed";
+    state.cause = null;
+    state.controllerPid = null;
+    state.childPid = null;
+    state.workspace = null;
+    state.workRoot = null;
+    writeState(runDir, state);
+    terminal = true;
+    return successFromState(runDir, state, task, false);
+  } catch (error) {
+    if (!terminal) {
       try {
-        git(repo, ["worktree", "remove", "--force", workspace], "workspace");
+        cleanupWorkspace(repo, state);
+        worktreeAdded = false;
+        cleanupTempFiles(runDir);
+        const failure = failedState(error);
+        state.status = failure.status;
+        state.cause = failure.cause;
+        state.controllerPid = null;
+        state.childPid = null;
+        state.workspace = null;
+        state.workRoot = null;
+        state.effect = effectFromDisk(runDir);
+        writeState(runDir, state);
       } catch {
-        rmSync(workspace, { recursive: true, force: true });
+        terminal = true;
       }
     }
+    throw error;
+  } finally {
+    cancel.dispose();
+    if (worktreeAdded) cleanupWorkspace(repo, state);
     rmSync(workRoot, { recursive: true, force: true });
   }
 }
