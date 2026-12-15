@@ -1,0 +1,11 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "patrol-developer",
+  "version": "2.5.0",
+  "description": "Patrol developer persona packaged with reusable Agent Skills themes and a provisional client-extension agent descriptor.",
+  "author": {
+    "name": "Patrol Works"
+  },
+  "license": "MIT",
+  "keywords": ["patrol", "personas", "developer", "skills", "agents"]
+}

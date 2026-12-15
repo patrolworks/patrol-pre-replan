@@ -3,27 +3,45 @@ import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 
 const repoRoot = resolve(import.meta.dir, "../..");
-const PLUGIN_ROOT = join(repoRoot, "plugins", "patrol-personas");
-const SKILLS_DIR = join(PLUGIN_ROOT, "skills");
-const AGENTS_DIR = join(PLUGIN_ROOT, "org.patrolworks.patrol", "agents");
-const EXPECTED_SKILLS = [
-  "patrol-consultant",
-  "patrol-developer",
-  "patrol-orchestrator",
-  "patrol-reviewer",
+const PLUGINS_ROOT = join(repoRoot, "plugins");
+
+interface ExpectedPlugin {
+  dir: string;
+  role: string;
+  themes: string[];
+}
+
+const EXPECTED_PLUGINS: ExpectedPlugin[] = [
+  {
+    dir: "patrol-consultant",
+    role: "consultant",
+    themes: ["business-scope-validation", "wave-revalidation"],
+  },
+  {
+    dir: "patrol-developer",
+    role: "developer",
+    themes: ["card-execution", "negative-proof", "pr-reporting", "test-boundaries"],
+  },
+  {
+    dir: "patrol-orchestrator",
+    role: "orchestrator",
+    themes: [
+      "docs-and-handoff",
+      "orchestration-decisions",
+      "parallelism-and-rotation",
+      "paid-call-safety",
+    ],
+  },
+  {
+    dir: "patrol-reviewer",
+    role: "reviewer",
+    themes: ["docs-and-test-audit", "mutation-audit", "pr-review"],
+  },
 ];
-const EXPECTED_AGENT_FILES = ["consultant.md", "developer.md", "orchestrator.md", "reviewer.md"];
-const EXPECTED_PLUGIN_FILES = [
-  "org.patrolworks.patrol/agents/consultant.md",
-  "org.patrolworks.patrol/agents/developer.md",
-  "org.patrolworks.patrol/agents/orchestrator.md",
-  "org.patrolworks.patrol/agents/reviewer.md",
-  "plugin.json",
-  "skills/patrol-consultant/SKILL.md",
-  "skills/patrol-developer/SKILL.md",
-  "skills/patrol-orchestrator/SKILL.md",
-  "skills/patrol-reviewer/SKILL.md",
-];
+const PERSONA_NAMES = new Set([
+  ...EXPECTED_PLUGINS.map((plugin) => plugin.dir),
+  ...EXPECTED_PLUGINS.map((plugin) => plugin.role),
+]);
 const MANIFEST_KEYS = [
   "$schema",
   "author",
@@ -132,12 +150,24 @@ function parseFrontmatter(text: string, label: string): ParsedDocument {
   };
 }
 
-function pluginFiles(): string[] {
-  const rootStat = lstatSync(PLUGIN_ROOT);
+function pluginRoot(plugin: ExpectedPlugin): string {
+  return join(PLUGINS_ROOT, plugin.dir);
+}
+
+function expectedPluginFiles(plugin: ExpectedPlugin): string[] {
+  return [
+    `org.patrolworks.patrol/agents/${plugin.role}.md`,
+    "plugin.json",
+    ...plugin.themes.map((theme) => `skills/${theme}/SKILL.md`),
+  ].sort();
+}
+
+function pluginFiles(root: string): string[] {
+  const rootStat = lstatSync(root);
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
     throw new Error("plugin root must be a real directory");
   }
-  const realRoot = realpathSync(PLUGIN_ROOT);
+  const realRoot = realpathSync(root);
   const files: string[] = [];
   const visit = (absolute: string): void => {
     const stat = lstatSync(absolute);
@@ -154,16 +184,32 @@ function pluginFiles(): string[] {
     if (!stat.isFile()) throw new Error(`non-regular entry: ${absolute}`);
     files.push(relative(realRoot, absolute).split("\\").join("/"));
   };
-  visit(PLUGIN_ROOT);
+  visit(root);
   return files.sort();
 }
 
-function readSkills(): Map<string, ParsedDocument> {
-  const skillDirs = readdirSync(SKILLS_DIR).sort();
-  expect(skillDirs).toEqual([...EXPECTED_SKILLS].sort());
+function readPluginFile(plugin: ExpectedPlugin, relativePath: string): string {
+  const absolute = join(pluginRoot(plugin), relativePath);
+  const stat = lstatSync(absolute);
+  expect(stat.isSymbolicLink()).toBe(false);
+  expect(stat.isFile()).toBe(true);
+  return readFileSync(absolute, "utf8");
+}
+
+function readManifest(plugin: ExpectedPlugin): Record<string, unknown> {
+  return asRecord(JSON.parse(readPluginFile(plugin, "plugin.json")) as unknown, "plugin.json");
+}
+
+function readSkills(plugin: ExpectedPlugin): Map<string, ParsedDocument> {
+  const skillsDir = join(pluginRoot(plugin), "skills");
+  const stat = lstatSync(skillsDir);
+  expect(stat.isSymbolicLink()).toBe(false);
+  expect(stat.isDirectory()).toBe(true);
+  const themes = readdirSync(skillsDir).sort();
+  expect(themes).toEqual([...plugin.themes].sort());
   const skills = new Map<string, ParsedDocument>();
-  for (const name of skillDirs) {
-    const directory = join(SKILLS_DIR, name);
+  for (const theme of themes) {
+    const directory = join(skillsDir, theme);
     const directoryStat = lstatSync(directory);
     expect(directoryStat.isSymbolicLink()).toBe(false);
     expect(directoryStat.isDirectory()).toBe(true);
@@ -172,115 +218,139 @@ function readSkills(): Map<string, ParsedDocument> {
     const fileStat = lstatSync(file);
     expect(fileStat.isSymbolicLink()).toBe(false);
     expect(fileStat.isFile()).toBe(true);
-    skills.set(name, parseFrontmatter(readFileSync(file, "utf8"), `skills/${name}/SKILL.md`));
+    skills.set(
+      theme,
+      parseFrontmatter(readFileSync(file, "utf8"), `${plugin.dir}/skills/${theme}/SKILL.md`),
+    );
   }
   return skills;
 }
 
-describe("personas Agent Plugins package", () => {
-  test("contains only the expected regular files, with no symlinks, escapes or plugin README", () => {
-    expect(existsSync(PLUGIN_ROOT)).toBe(true);
-    expect(pluginFiles()).toEqual(EXPECTED_PLUGIN_FILES);
-    expect(existsSync(join(PLUGIN_ROOT, "README.md"))).toBe(false);
-  });
-
-  test("plugin.json is a closed, typed Agent Plugins 1.0.0 manifest", () => {
-    const manifestText = readFileSync(join(PLUGIN_ROOT, "plugin.json"), "utf8");
-    const manifest = asRecord(JSON.parse(manifestText) as unknown, "plugin.json");
-    expect(Object.keys(manifest).sort()).toEqual(MANIFEST_KEYS);
-    expect(manifest.$schema).toBe("https://agent-plugins.org/schemas/1.0.0/plugin.schema.json");
-    expect(typeof manifest.name).toBe("string");
-    const name = manifest.name as string;
-    expect(name.length).toBeGreaterThanOrEqual(1);
-    expect(name.length).toBeLessThanOrEqual(64);
-    expect(name).toMatch(PLUGIN_NAME_PATTERN);
-    expect(name.includes("--")).toBe(false);
-    expect(name.includes("..")).toBe(false);
-    expect(name).toBe("patrol-personas");
-    expect(manifest.version).toBe("2.5.0");
-    expect(typeof manifest.description).toBe("string");
-    const description = manifest.description as string;
-    expect(description.trim().length).toBeGreaterThan(0);
-    expect(description.length).toBeLessThanOrEqual(1024);
-    const author = asRecord(manifest.author, "author");
-    for (const key of Object.keys(author)) {
-      expect(["name", "email", "url"]).toContain(key);
-    }
-    expect(typeof author.name).toBe("string");
-    expect((author.name as string).trim().length).toBeGreaterThan(0);
-    for (const key of ["email", "url"]) {
-      if (author[key] !== undefined) {
-        expect(typeof author[key]).toBe("string");
-        expect((author[key] as string).trim().length).toBeGreaterThan(0);
+describe("personas Agent Plugins packages", () => {
+  test("contains exactly the four expected plugins with their expected regular files and no symlinks, escapes or README", () => {
+    const pluginsStat = lstatSync(PLUGINS_ROOT);
+    expect(pluginsStat.isSymbolicLink()).toBe(false);
+    expect(pluginsStat.isDirectory()).toBe(true);
+    expect(readdirSync(PLUGINS_ROOT).sort()).toEqual(EXPECTED_PLUGINS.map((plugin) => plugin.dir));
+    const allThemes = new Set<string>();
+    for (const plugin of EXPECTED_PLUGINS) {
+      const root = pluginRoot(plugin);
+      const stat = lstatSync(root);
+      expect(stat.isSymbolicLink()).toBe(false);
+      expect(stat.isDirectory()).toBe(true);
+      expect(pluginFiles(root)).toEqual(expectedPluginFiles(plugin));
+      expect(existsSync(join(root, "README.md"))).toBe(false);
+      for (const theme of plugin.themes) {
+        expect(allThemes.has(theme)).toBe(false);
+        expect(PERSONA_NAMES.has(theme)).toBe(false);
+        allThemes.add(theme);
       }
     }
-    expect(typeof manifest.license).toBe("string");
-    expect((manifest.license as string).trim().length).toBeGreaterThan(0);
-    expect(Array.isArray(manifest.keywords)).toBe(true);
-    const keywords = manifest.keywords as unknown[];
-    expect(keywords.length).toBeGreaterThan(0);
-    for (const keyword of keywords) {
-      expect(typeof keyword).toBe("string");
-      expect((keyword as string).trim().length).toBeGreaterThan(0);
-    }
+    expect(allThemes.size).toBe(13);
   });
 
-  test("discovers exactly four skills from immediate children of skills/ with regular SKILL.md", () => {
-    const skills = readSkills();
-    expect([...skills.keys()].sort()).toEqual([...EXPECTED_SKILLS].sort());
-  });
-
-  test("each skill frontmatter follows the Agent Skills rules and metadata contract", () => {
-    const skills = readSkills();
-    for (const skillName of EXPECTED_SKILLS) {
-      const parsed = skills.get(skillName);
-      if (parsed === undefined) throw new Error(`missing parsed skill: ${skillName}`);
-      const { data, body } = parsed;
-      expect(Object.keys(data).sort()).toEqual(["description", "metadata", "name"]);
-      expect(data.name).toBe(skillName);
-      expect(skillName.length).toBeLessThanOrEqual(64);
-      expect(skillName).toMatch(SKILL_NAME_PATTERN);
-      expect(typeof data.description).toBe("string");
-      const description = data.description as string;
+  test("every plugin.json is a closed, typed Agent Plugins 1.0.0 manifest named after its directory", () => {
+    for (const plugin of EXPECTED_PLUGINS) {
+      const manifest = readManifest(plugin);
+      expect(Object.keys(manifest).sort()).toEqual(MANIFEST_KEYS);
+      expect(manifest.$schema).toBe("https://agent-plugins.org/schemas/1.0.0/plugin.schema.json");
+      expect(typeof manifest.name).toBe("string");
+      const name = manifest.name as string;
+      expect(name.length).toBeGreaterThanOrEqual(1);
+      expect(name.length).toBeLessThanOrEqual(64);
+      expect(name).toMatch(PLUGIN_NAME_PATTERN);
+      expect(name.includes("--")).toBe(false);
+      expect(name.includes("..")).toBe(false);
+      expect(name).toBe(plugin.dir);
+      expect(manifest.version).toBe("2.5.0");
+      expect(typeof manifest.description).toBe("string");
+      const description = manifest.description as string;
       expect(description.trim().length).toBeGreaterThan(0);
       expect(description.length).toBeLessThanOrEqual(1024);
-      const metadata = asRecord(data.metadata, `${skillName} metadata`);
-      expect(Object.keys(metadata).sort()).toEqual(["project", "role", "version"]);
-      for (const value of Object.values(metadata)) expect(typeof value).toBe("string");
-      expect(metadata.project).toBe("patrol");
-      expect(metadata.role).toBe(skillName.replace(/^patrol-/, ""));
-      expect(metadata.version).toBe("2.5");
-      expect(body.length).toBeGreaterThan(0);
+      expect(description.toLowerCase()).toContain(plugin.role);
+      const author = asRecord(manifest.author, `${plugin.dir} author`);
+      for (const key of Object.keys(author)) {
+        expect(["name", "email", "url"]).toContain(key);
+      }
+      expect(author.name).toBe("Patrol Works");
+      for (const key of ["email", "url"]) {
+        if (author[key] !== undefined) {
+          expect(typeof author[key]).toBe("string");
+          expect((author[key] as string).trim().length).toBeGreaterThan(0);
+        }
+      }
+      expect(manifest.license).toBe("MIT");
+      expect(Array.isArray(manifest.keywords)).toBe(true);
+      const keywords = manifest.keywords as unknown[];
+      expect(keywords.length).toBeGreaterThan(0);
+      for (const keyword of keywords) {
+        expect(typeof keyword).toBe("string");
+        expect((keyword as string).trim().length).toBeGreaterThan(0);
+      }
     }
   });
 
-  test("client extension agents have valid frontmatter and reference existing skills", () => {
-    const skills = readSkills();
-    expect(readdirSync(AGENTS_DIR).sort()).toEqual(EXPECTED_AGENT_FILES);
-    for (const file of EXPECTED_AGENT_FILES) {
-      const absolute = join(AGENTS_DIR, file);
-      const stat = lstatSync(absolute);
-      expect(stat.isSymbolicLink()).toBe(false);
-      expect(stat.isFile()).toBe(true);
+  test("each plugin discovers exactly its expected immediate theme skills and no theme is named after a persona", () => {
+    for (const plugin of EXPECTED_PLUGINS) {
+      const skills = readSkills(plugin);
+      for (const theme of skills.keys()) {
+        expect(PERSONA_NAMES.has(theme)).toBe(false);
+        expect(theme.startsWith("patrol-")).toBe(false);
+      }
+      expect([...skills.keys()].sort()).toEqual([...plugin.themes].sort());
+    }
+  });
+
+  test("each theme SKILL.md follows the Agent Skills rules and theme metadata contract", () => {
+    for (const plugin of EXPECTED_PLUGINS) {
+      const skills = readSkills(plugin);
+      for (const theme of plugin.themes) {
+        const parsed = skills.get(theme);
+        if (parsed === undefined) throw new Error(`missing parsed theme: ${theme}`);
+        const { data, body } = parsed;
+        expect(Object.keys(data).sort()).toEqual(["description", "metadata", "name"]);
+        expect(data.name).toBe(theme);
+        expect(theme.length).toBeLessThanOrEqual(64);
+        expect(theme).toMatch(SKILL_NAME_PATTERN);
+        expect(typeof data.description).toBe("string");
+        const description = data.description as string;
+        expect(description.trim().length).toBeGreaterThan(0);
+        expect(description.length).toBeLessThanOrEqual(1024);
+        const metadata = asRecord(data.metadata, `${theme} metadata`);
+        expect(Object.keys(metadata).sort()).toEqual(["project", "theme", "version"]);
+        for (const value of Object.values(metadata)) expect(typeof value).toBe("string");
+        expect(metadata.project).toBe("patrol");
+        expect(metadata.theme).toBe(theme);
+        expect(metadata.version).toBe("2.5");
+        expect(body.length).toBeGreaterThan(0);
+      }
+    }
+  });
+
+  test("each client extension agent references existing themes and covers every theme of its plugin", () => {
+    for (const plugin of EXPECTED_PLUGINS) {
+      const skills = readSkills(plugin);
+      const relativeAgent = `org.patrolworks.patrol/agents/${plugin.role}.md`;
       const parsed = parseFrontmatter(
-        readFileSync(absolute, "utf8"),
-        `org.patrolworks.patrol/agents/${file}`,
+        readPluginFile(plugin, relativeAgent),
+        `${plugin.dir}/${relativeAgent}`,
       );
-      const role = file.replace(/\.md$/, "");
       expect(Object.keys(parsed.data).sort()).toEqual(["description", "name", "skills"]);
-      expect(parsed.data.name).toBe(`patrol-${role}`);
+      expect(parsed.data.name).toBe(plugin.dir);
       expect(typeof parsed.data.description).toBe("string");
       const description = parsed.data.description as string;
       expect(description.trim().length).toBeGreaterThan(0);
       expect(description.length).toBeLessThanOrEqual(1024);
       expect(Array.isArray(parsed.data.skills)).toBe(true);
       const references = parsed.data.skills as unknown[];
-      expect(references.length).toBeGreaterThan(0);
+      expect([...references].sort()).toEqual([...plugin.themes].sort());
       for (const reference of references) {
         expect(typeof reference).toBe("string");
         expect(skills.has(reference as string)).toBe(true);
       }
-      expect(references).toContain(`patrol-${role}`);
+      for (const theme of plugin.themes) {
+        expect(parsed.body).toContain(theme);
+      }
       expect(parsed.body.length).toBeGreaterThan(0);
     }
   });
