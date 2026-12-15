@@ -395,6 +395,55 @@ test("a lost create-only race that ends at the same commit reports reuse", () =>
   }
 });
 
+test("a create-only failure that leaves no branch is an error, and the next run publishes", () => {
+  const fixture = makeFixture();
+  const shim = join(fixture.root, "shim-fail");
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  mkdirSync(shim);
+  // The ref creation fails and creates nothing, which is neither a race won by another process nor a reuse.
+  writeFileSync(
+    join(shim, "git"),
+    [
+      "#!/bin/sh",
+      'prev=""',
+      "update=0",
+      'for a in "$@"; do',
+      '  if [ "$prev" = "update-ref" ] && [ "${a#refs/heads/patrol/}" != "$a" ]; then update=1; fi',
+      '  prev="$a"',
+      "done",
+      'if [ "$update" = "1" ]; then exit 1; fi',
+      `exec ${realGit} "$@"`,
+      "",
+    ].join("\n"),
+  );
+  spawnSync("chmod", ["755", join(shim, "git")]);
+  try {
+    const { runKey, commit } = completeRun(fixture);
+    const failing = spawnSync(
+      "bun",
+      [cliPath, "forge", "--repo", fixture.repo, "--run", runKey, "--bare", fixture.bare],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${shim}:${process.env.PATH ?? ""}` },
+      },
+    );
+    expect(failing.status).toBe(1);
+    expect(failing.stdout ?? "").toBe("");
+    expect(failing.stderr ?? "").toContain(
+      "error: bare: branch could not be created in the destination",
+    );
+    expect(bareRefs(fixture.bare)).toEqual([]);
+    // The object may already be in the destination; that is not a published run.
+    const published = forge(fixture, runKey);
+    expect(published.code).toBe(0);
+    expect(field(published.stdout, "reused")).toBe("false");
+    expect(bareRefs(fixture.bare)).toEqual([`refs/heads/patrol/${runKey} ${commit}`]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("a commit with more than one parent is refused even when its tree matches", () => {
   const fixture = makeFixture();
   const indexPath = join(fixture.root, "merge-index");

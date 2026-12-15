@@ -17,8 +17,9 @@ import { ForgeError } from "./errors.ts";
  * Contract after the fetch: the object transfer can succeed and the ref still not be created — a lost create-only
  * race, or a failure between the two steps — so the destination may keep the commit object without a new branch.
  * From that point the guarantee is about the ref, never the object store: the command either reports the branch at
- * the expected commit (`reused: true`) or fails without creating it, and a later run of the same publish reports
- * `reused: true` because the object is already there.
+ * the expected commit (`reused: true`) or fails without creating it. An object without the ref is not a published
+ * run: the next invocation of the same publish reuses the object it already has, creates the branch, and reports
+ * `reused: false`; only a branch already at that commit reports `reused: true`.
  */
 export interface ForgeOptions {
   repo: string;
