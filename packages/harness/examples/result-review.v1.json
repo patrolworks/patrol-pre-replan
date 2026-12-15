@@ -1,0 +1,19 @@
+{
+  "schema": "result/1",
+  "task": {
+    "id": "preflight-task-1",
+    "base": "0123456789abcdef0123456789abcdef01234567",
+    "candidate": "review-1"
+  },
+  "candidate": "review-1",
+  "category": "review",
+  "score": 4,
+  "findings": [
+    {
+      "path": "patrol-note.md",
+      "line": 1,
+      "severity": "non-blocking",
+      "message": "The note is accurate and stays within the allowed path."
+    }
+  ]
+}
