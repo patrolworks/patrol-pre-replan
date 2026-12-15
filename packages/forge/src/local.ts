@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import { EVIDENCE_FILE, EVIDENCE_SCHEMA, readEvidence } from "../../runner/src/branch.ts";
 import { readState } from "../../runner/src/state.ts";
 import { ForgeError } from "./errors.ts";
@@ -10,9 +10,15 @@ import { ForgeError } from "./errors.ts";
 /**
  * Local forge: publish one completed run into an explicit bare repository.
  *
- * Everything is validated before the destination is touched, so a refusal never changes it. The publication is
- * create-only: the branch is created when it is missing, and a branch that already points at the expected commit
- * is reported as reused instead of being moved.
+ * Everything is validated before the destination is touched, so every refusal up to the fetch leaves it exactly as
+ * it was. The publication is create-only: the branch is created when it is missing, and a branch that already points
+ * at the expected commit is reported as reused instead of being moved.
+ *
+ * Contract after the fetch: the object transfer can succeed and the ref still not be created — a lost create-only
+ * race, or a failure between the two steps — so the destination may keep the commit object without a new branch.
+ * From that point the guarantee is about the ref, never the object store: the command either reports the branch at
+ * the expected commit (`reused: true`) or fails without creating it, and a later run of the same publish reports
+ * `reused: true` because the object is already there.
  */
 export interface ForgeOptions {
   repo: string;
@@ -144,6 +150,23 @@ function resolveBare(path: string): string {
   return bare;
 }
 
+/** Non-throwing commit lookup: a missing commit must never leak a git message or a machine path. */
+function resolveCommit(repo: string, commit: string): string | null {
+  try {
+    const value = execFileSync(
+      "git",
+      ["-C", repo, "rev-parse", "--verify", "--quiet", `${commit}^{commit}`],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+      },
+    ).trim();
+    return value.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
 function bareRef(bare: string, branch: string): string | null {
   const args = ["--git-dir", bare, "rev-parse", "--verify", "--quiet", `refs/heads/${branch}`];
   try {
@@ -163,7 +186,6 @@ export function publishRun(options: ForgeOptions): ForgeOutcome {
   if (!RUN_KEY_PATTERN.test(options.run)) {
     throw new ForgeError("run", "run key is invalid");
   }
-  if (isAbsolute(options.run)) throw new ForgeError("run", "run key is invalid");
   const gitDirectory = resolve(repo, git(repo, ["rev-parse", "--absolute-git-dir"], "repo").trim());
   const runDir = join(gitDirectory, "patrol", "runs", options.run);
   if (!existsSync(runDir)) throw new ForgeError("run", "run does not exist");
@@ -181,6 +203,9 @@ export function publishRun(options: ForgeOptions): ForgeOutcome {
   if (!existsSync(patchPath)) throw new ForgeError("state", "run patch is missing");
 
   const receipt = readReceipt(receiptPath);
+  if (state.identity.base !== receipt.base) {
+    throw new ForgeError("state", "run state base does not match the receipt");
+  }
   const patchSha256 = patchDigest(patchPath);
   if (patchSha256 !== receipt.patch.sha256) {
     throw new ForgeError("receipt", "run patch does not match its receipt");
@@ -206,16 +231,17 @@ export function publishRun(options: ForgeOptions): ForgeOutcome {
   }
 
   const commit = evidence.commit;
-  const known = git(
-    repo,
-    ["rev-parse", "--verify", "--quiet", `${commit}^{commit}`],
-    "commit",
-  ).toLowerCase();
-  if (known.trim() !== commit) {
-    throw new ForgeError("commit", "run evidence commit is not a commit of this repository");
+  if (resolveCommit(repo, commit) !== commit) {
+    throw new ForgeError("commit", "run evidence commit is missing from this repository");
   }
-  const parent = git(repo, ["rev-parse", `${commit}^`], "commit").toLowerCase();
-  if (parent.trim() !== receipt.base) {
+  const parents = git(repo, ["rev-list", "--parents", "-n", "1", commit], "commit")
+    .trim()
+    .split(/\s+/)
+    .slice(1);
+  if (parents.length !== 1) {
+    throw new ForgeError("commit", "run evidence commit must have exactly one parent");
+  }
+  if (parents[0] !== receipt.base) {
     throw new ForgeError("commit", "run evidence commit does not apply the patch over the base");
   }
   const tree = git(repo, ["rev-parse", `${commit}^{tree}`], "commit").toLowerCase();
@@ -260,10 +286,22 @@ export function publishRun(options: ForgeOptions): ForgeOutcome {
     });
   } catch {
     const raced = bareRef(bare, branch);
-    if (raced !== null && raced !== commit) {
+    if (raced === null) {
+      throw new ForgeError("bare", "branch could not be created in the destination");
+    }
+    if (raced !== commit) {
       throw new ForgeError("ref", `branch ${branch} already exists at another commit`);
     }
-    throw new ForgeError("bare", "branch could not be created in the destination");
+    return {
+      status: "ok",
+      reused: true,
+      runKey: options.run,
+      base: receipt.base,
+      branch,
+      commit,
+      patchSha256,
+      bare,
+    };
   }
 
   return {
