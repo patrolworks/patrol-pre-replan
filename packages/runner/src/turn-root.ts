@@ -168,6 +168,14 @@ export function resolveOwnedTurn(
 ): TurnPaths | null {
   const paths = turnPaths(gitDir, runKey);
   validatePersistedPaths(paths, state);
+  const parentStat = lstatOrNull(join(gitDir, "patrol"));
+  if (parentStat === null) return null;
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new RunnerError("state", "turn root parent is invalid");
+  }
+  if ((Number(parentStat.mode) & 0o077) !== 0) {
+    throw new RunnerError("state", "turn root parent is not private");
+  }
   const rootStat = lstatOrNull(paths.root);
   if (rootStat === null) return null;
   if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) {
