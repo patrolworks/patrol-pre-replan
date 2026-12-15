@@ -50,14 +50,15 @@ export function loadCanonicalResultText(): string {
 }
 
 /** Reject an unresolved template placeholder without echoing its value. */
-export function assertNoPlaceholders(text: string, label: "prompt" | "example"): void {
+export function assertNoPlaceholders(text: string, label: "prompt" | "example" | "result"): void {
   if (PLACEHOLDER_PATTERN.test(text)) {
-    throw new HarnessError(
-      "placeholder",
+    const message =
       label === "prompt"
         ? "prompt contains an unresolved placeholder"
-        : "result example contains an unresolved placeholder",
-    );
+        : label === "example"
+          ? "result example contains an unresolved placeholder"
+          : "result contains an unresolved placeholder";
+    throw new HarnessError("placeholder", message);
   }
 }
 

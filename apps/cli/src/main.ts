@@ -4,11 +4,15 @@ import { CardError } from "../../../packages/core/src/card.ts";
 import { ResultError } from "../../../packages/core/src/result.ts";
 import { ForgeError } from "../../../packages/forge/src/errors.ts";
 import { publishRun } from "../../../packages/forge/src/local.ts";
+import { HarnessError } from "../../../packages/harness/src/errors.ts";
+import type { ExecutorKind } from "../../../packages/harness/src/executor.ts";
+import { EXTERNAL_CREDENTIAL_ENV } from "../../../packages/harness/src/http-transport.ts";
 import { RunnerError } from "../../../packages/runner/src/errors.ts";
-import { runCard } from "../../../packages/runner/src/run.ts";
+import { type RunOptions, runCard } from "../../../packages/runner/src/run.ts";
 
 const USAGE =
-  "usage: patrol run --repo <dir> --card <file>\n" +
+  "usage: patrol run --repo <dir> --card <file> [--executor fake|external --url <loopback-url> " +
+  "[--timeout-ms <ms>]]\n" +
   "       patrol forge --repo <dir> --run <run-key> --bare <dir>";
 
 function usageError(message: string): never {
@@ -16,30 +20,57 @@ function usageError(message: string): never {
   exit(2);
 }
 
-function parseRunArgs(args: readonly string[]): { repo: string; card: string } {
-  let repo: string | undefined;
-  let card: string | undefined;
+interface ParsedRunArgs {
+  repo: string;
+  card: string;
+  executor: ExecutorKind;
+  url: string | undefined;
+  timeoutMs: number | undefined;
+}
+
+function parseRunArgs(args: readonly string[]): ParsedRunArgs {
+  const values = new Map<string, string>();
+  const allowed = ["--repo", "--card", "--executor", "--url", "--timeout-ms"];
   for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index];
-    if (arg === "--repo" || arg === "--card") {
-      const value = args[index + 1];
-      if (value === undefined || value.startsWith("--")) {
-        usageError(`${arg} requires a value`);
-      }
-      if (arg === "--repo") repo = value;
-      else card = value;
-      index += 1;
-    } else if (arg?.startsWith("--repo=")) {
-      repo = arg.slice("--repo=".length);
-    } else if (arg?.startsWith("--card=")) {
-      card = arg.slice("--card=".length);
-    } else {
-      usageError(`unexpected argument: ${arg ?? ""}`);
+    const raw = args[index] ?? "";
+    let name = raw;
+    let inline: string | undefined;
+    if (raw.startsWith("--") && raw.includes("=")) {
+      const separator = raw.indexOf("=");
+      name = raw.slice(0, separator);
+      inline = raw.slice(separator + 1);
     }
+    if (!allowed.includes(name)) usageError(`unexpected argument: ${raw}`);
+    const value = inline ?? args[index + 1];
+    if (value === undefined || (inline === undefined && value.startsWith("--"))) {
+      usageError(`${name} requires a value`);
+    }
+    values.set(name, value);
+    if (inline === undefined) index += 1;
   }
+  const repo = values.get("--repo");
+  const card = values.get("--card");
   if (repo === undefined || repo.length === 0) usageError("--repo is required");
   if (card === undefined || card.length === 0) usageError("--card is required");
-  return { repo, card };
+  const executorRaw = values.get("--executor") ?? "fake";
+  if (executorRaw !== "fake" && executorRaw !== "external") {
+    usageError("--executor must be fake or external");
+  }
+  const url = values.get("--url");
+  const timeoutRaw = values.get("--timeout-ms");
+  let timeoutMs: number | undefined;
+  if (timeoutRaw !== undefined) {
+    if (!/^[1-9]\d*$/.test(timeoutRaw)) usageError("--timeout-ms must be a positive integer");
+    timeoutMs = Number(timeoutRaw);
+    if (!Number.isSafeInteger(timeoutMs)) usageError("--timeout-ms must be a positive integer");
+  }
+  if (executorRaw === "external") {
+    if (url === undefined) usageError("--executor external requires --url");
+  } else {
+    if (url !== undefined) usageError("--url requires --executor external");
+    if (timeoutMs !== undefined) usageError("--timeout-ms requires --executor external");
+  }
+  return { repo, card, executor: executorRaw, url, timeoutMs };
 }
 
 function parseForgeArgs(args: readonly string[]): { repo: string; run: string; bare: string } {
@@ -75,6 +106,8 @@ function fail(code: string, message: string): never {
 }
 
 async function main(): Promise<void> {
+  const envCredential = process.env[EXTERNAL_CREDENTIAL_ENV] ?? null;
+  delete process.env[EXTERNAL_CREDENTIAL_ENV];
   const [command, ...rest] = argv.slice(2);
   if (command === "--help" || command === "-h") {
     stdout.write(`${USAGE}\n`);
@@ -105,8 +138,39 @@ async function main(): Promise<void> {
   }
   if (command !== "run") usageError(command ? `unknown command: ${command}` : "missing command");
   const options = parseRunArgs(rest);
+  const runOptions: RunOptions = {
+    repo: options.repo,
+    card: options.card,
+    executor: options.executor,
+  };
+  if (options.executor === "external") {
+    if (options.url === undefined) usageError("--executor external requires --url");
+    runOptions.external = {
+      url: options.url,
+      credential: envCredential,
+      timeoutMs: options.timeoutMs,
+    };
+  }
   try {
-    const outcome = await runCard(options);
+    const outcome = await runCard(runOptions);
+    if (outcome.status === "reviewed") {
+      stdout.write(
+        [
+          "status: reviewed",
+          `reused: ${outcome.reused ? "true" : "false"}`,
+          `run: ${outcome.runKey}`,
+          `base: ${outcome.base}`,
+          `task: ${outcome.task.id}`,
+          `candidate: ${outcome.result.candidate}`,
+          `category: ${outcome.result.category}`,
+          `score: ${outcome.result.score}`,
+          `findings: ${outcome.result.findings.length}`,
+          `result: ${JSON.stringify(outcome.result)}`,
+          "",
+        ].join("\n"),
+      );
+      return;
+    }
     if (outcome.status === "interrupted") {
       const lines = [
         "status: interrupted",
@@ -145,6 +209,7 @@ async function main(): Promise<void> {
     if (
       error instanceof ResultError ||
       error instanceof RunnerError ||
+      error instanceof HarnessError ||
       error instanceof CardError ||
       error instanceof ForgeError
     ) {

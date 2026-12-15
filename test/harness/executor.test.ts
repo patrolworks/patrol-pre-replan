@@ -46,17 +46,18 @@ async function asyncError(promise: Promise<unknown>): Promise<unknown> {
 test("fake is the default and the only executor enabled for CI", () => {
   expect(DEFAULT_EXECUTOR).toBe("fake");
   expect(CI_EXECUTORS).toEqual(["fake"]);
+  expect(CI_EXECUTORS).not.toContain("external");
   expect(resolveExecutorKind()).toBe("fake");
   expect(resolveExecutorKind("fake")).toBe("fake");
+  expect(resolveExecutorKind("external")).toBe("external");
   let error: unknown = null;
   try {
-    resolveExecutorKind("external");
+    resolveExecutorKind("unknown");
   } catch (caught) {
     error = caught;
   }
   expect(error).toBeInstanceOf(HarnessError);
   expect((error as HarnessError).code).toBe("executor");
-  expect((error as Error).message).toContain("only the fake executor");
 });
 
 test("external adapter renders the real prompt and returns the stub transport result/1 payload", async () => {

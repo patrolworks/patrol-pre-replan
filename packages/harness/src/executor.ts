@@ -57,26 +57,21 @@ export interface ExternalExecutorTransport {
 }
 
 export interface ExternalExecutorOptions {
-  timeoutMs?: number;
-  promptTemplate?: string;
-  exampleText?: string;
+  timeoutMs?: number | undefined;
+  promptTemplate?: string | undefined;
+  exampleText?: string | undefined;
 }
 
 export const DEFAULT_EXTERNAL_TIMEOUT_MS = 120_000;
 
 /**
- * Resolve the executor selected for a run. Only the fake executor is enabled: the external boundary is
- * explicit, injected in tests with a stub transport, and is not reachable from the CLI in this card.
+ * Resolve the executor selected for a run. The fake executor is the default and the only one CI selects
+ * without an explicit opt-in flag; `external` is returned only when the caller asks for it by name.
  */
 export function resolveExecutorKind(requested?: string): ExecutorKind {
   const kind = requested ?? DEFAULT_EXECUTOR;
-  if (kind !== "fake") {
-    throw new HarnessError(
-      "executor",
-      "only the fake executor is enabled; external executors require an explicit opt-in",
-    );
-  }
-  return "fake";
+  if (kind === "fake" || kind === "external") return kind;
+  throw new HarnessError("executor", "unknown executor");
 }
 
 /**

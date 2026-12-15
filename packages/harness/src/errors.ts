@@ -1,4 +1,4 @@
-export type HarnessErrorCode = "prompt" | "placeholder" | "example" | "executor";
+export type HarnessErrorCode = "prompt" | "placeholder" | "example" | "executor" | "limit" | "url";
 
 /** Stable error codes for offline harness preflight and external executor boundary operations. */
 export class HarnessError extends Error {
