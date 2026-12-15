@@ -40,8 +40,10 @@ A completed run leaves the fixture checkout untouched and prints the paths of th
 `receipt.json`, together with the local branch and evidence file it created. Interrupted and failed runs leave no
 local branch or evidence file. Run state lives under the repository's Git metadata, so invoking the same card again
 reopens the same run instead of creating a second effect. Sending SIGTERM to a running controller cancels it; a later
-invocation of the same card reconciles a hard-killed run into the `interrupted` state with a cause. A different card
-in the same repository has its own run key and can still run.
+invocation of the same card reconciles a hard-killed run into the `interrupted` state with a cause when the child PID
+was recorded. If the controller died after the spawn but before recording the child PID, reopening refuses with a
+state error and preserves the run state. A different card in the same repository has its own run key and can still
+run.
 
 ## Documentation
 
