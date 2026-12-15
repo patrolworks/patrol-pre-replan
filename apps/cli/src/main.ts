@@ -2,10 +2,14 @@
 import { argv, exit, stderr, stdout } from "node:process";
 import { CardError } from "../../../packages/core/src/card.ts";
 import { ResultError } from "../../../packages/core/src/result.ts";
+import { ForgeError } from "../../../packages/forge/src/errors.ts";
+import { publishRun } from "../../../packages/forge/src/local.ts";
 import { RunnerError } from "../../../packages/runner/src/errors.ts";
 import { runCard } from "../../../packages/runner/src/run.ts";
 
-const USAGE = "usage: patrol run --repo <dir> --card <file>";
+const USAGE =
+  "usage: patrol run --repo <dir> --card <file>\n" +
+  "       patrol forge --repo <dir> --run <run-key> --bare <dir>";
 
 function usageError(message: string): never {
   stderr.write(`error: usage: ${message}\n${USAGE}\n`);
@@ -38,6 +42,33 @@ function parseRunArgs(args: readonly string[]): { repo: string; card: string } {
   return { repo, card };
 }
 
+function parseForgeArgs(args: readonly string[]): { repo: string; run: string; bare: string } {
+  const values = new Map<string, string>();
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index] ?? "";
+    const [name, inline] =
+      arg.startsWith("--") && arg.includes("=")
+        ? [arg.slice(0, arg.indexOf("=")), arg.slice(arg.indexOf("=") + 1)]
+        : [arg, undefined];
+    if (name !== "--repo" && name !== "--run" && name !== "--bare") {
+      usageError(`unexpected argument: ${arg}`);
+    }
+    const next = inline ?? args[index + 1];
+    if (next === undefined || (inline === undefined && next.startsWith("--"))) {
+      usageError(`${name} requires a value`);
+    }
+    values.set(name, next);
+    if (inline === undefined) index += 1;
+  }
+  const repo = values.get("--repo");
+  const run = values.get("--run");
+  const bare = values.get("--bare");
+  if (repo === undefined || repo.length === 0) usageError("--repo is required");
+  if (run === undefined || run.length === 0) usageError("--run is required");
+  if (bare === undefined || bare.length === 0) usageError("--bare is required");
+  return { repo, run, bare };
+}
+
 function fail(code: string, message: string): never {
   stderr.write(`error: ${code}: ${message}\n`);
   exit(1);
@@ -47,6 +78,29 @@ async function main(): Promise<void> {
   const [command, ...rest] = argv.slice(2);
   if (command === "--help" || command === "-h") {
     stdout.write(`${USAGE}\n`);
+    return;
+  }
+  if (command === "forge") {
+    const options = parseForgeArgs(rest);
+    try {
+      const outcome = publishRun(options);
+      stdout.write(
+        [
+          "status: ok",
+          `reused: ${outcome.reused ? "true" : "false"}`,
+          `run: ${outcome.runKey}`,
+          `base: ${outcome.base}`,
+          `branch: ${outcome.branch}`,
+          `commit: ${outcome.commit}`,
+          `patch: ${outcome.patchSha256}`,
+          `bare: ${outcome.bare}`,
+          "",
+        ].join("\n"),
+      );
+    } catch (error) {
+      if (error instanceof ForgeError) fail(error.code, error.message);
+      fail("internal", "unexpected failure");
+    }
     return;
   }
   if (command !== "run") usageError(command ? `unknown command: ${command}` : "missing command");
@@ -91,7 +145,8 @@ async function main(): Promise<void> {
     if (
       error instanceof ResultError ||
       error instanceof RunnerError ||
-      error instanceof CardError
+      error instanceof CardError ||
+      error instanceof ForgeError
     ) {
       fail(error.code, error.message);
     }
