@@ -45,8 +45,8 @@ failure occurs a second time.
 
 - The reviewer returns three lists: **blocking**, **not blocking** and **verified**. The not-blocking items go to
   the maintainer's backlog; they do not open follow-up pull requests during the phase.
-- A card has **two review rounds** at most. After that, or once it runs over its time limit, the lead cuts it: the
-  card is split or its scope is reduced, never extended.
+- A card has **three attempts** of the build/review loop at most (rounds 1/3, 2/3 and 3/3). After that, or once it
+  runs over its time limit, the lead cuts it: the card is split or its scope is reduced, never extended.
 
 ## Models and cost
 

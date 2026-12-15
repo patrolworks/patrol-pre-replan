@@ -332,6 +332,191 @@ test("a commit whose parent is the base but whose tree diverges is refused", () 
   }
 });
 
+test("a missing commit is refused with its own message and no machine path", () => {
+  const fixture = makeFixture();
+  try {
+    const { runKey, runDir } = completeRun(fixture);
+    const evidenceFile = join(runDir, "effect", "evidence.json");
+    const evidence = JSON.parse(readFileSync(evidenceFile, "utf8")) as Record<string, unknown>;
+    writeFileSync(
+      evidenceFile,
+      `${JSON.stringify({ ...evidence, commit: "a".repeat(40) }, null, 2)}\n`,
+      "utf8",
+    );
+    const result = forge(fixture, runKey);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      "error: commit: run evidence commit is missing from this repository",
+    );
+    expect(result.stderr).not.toContain(fixture.repo);
+    expect(result.stderr).not.toContain("git -C");
+    expect(bareRefs(fixture.bare)).toEqual([]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a lost create-only race that ends at the same commit reports reuse", () => {
+  const fixture = makeFixture();
+  const shim = join(fixture.root, "shim");
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  mkdirSync(shim);
+  // The first update-ref of the run branch applies for real and then fails, as a racing process would.
+  writeFileSync(
+    join(shim, "git"),
+    [
+      "#!/bin/sh",
+      'prev=""',
+      "update=0",
+      'for a in "$@"; do',
+      '  if [ "$prev" = "update-ref" ] && [ "${a#refs/heads/patrol/}" != "$a" ]; then update=1; fi',
+      '  prev="$a"',
+      "done",
+      `if [ "$update" = "1" ]; then ${realGit} "$@"; exit 1; fi`,
+      `exec ${realGit} "$@"`,
+      "",
+    ].join("\n"),
+  );
+  spawnSync("chmod", ["755", join(shim, "git")]);
+  try {
+    const { runKey, commit } = completeRun(fixture);
+    const env = { ...process.env, PATH: `${shim}:${process.env.PATH ?? ""}` };
+    const result = spawnSync(
+      "bun",
+      [cliPath, "forge", "--repo", fixture.repo, "--run", runKey, "--bare", fixture.bare],
+      { cwd: repoRoot, encoding: "utf8", env },
+    );
+    expect(result.status).toBe(0);
+    expect((result.stdout ?? "").includes("reused: true")).toBe(true);
+    expect(bareRefs(fixture.bare)).toEqual([`refs/heads/patrol/${runKey} ${commit}`]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a create-only failure that leaves no branch is an error, and the next run publishes", () => {
+  const fixture = makeFixture();
+  const shim = join(fixture.root, "shim-fail");
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  mkdirSync(shim);
+  // The ref creation fails and creates nothing, which is neither a race won by another process nor a reuse.
+  writeFileSync(
+    join(shim, "git"),
+    [
+      "#!/bin/sh",
+      'prev=""',
+      "update=0",
+      'for a in "$@"; do',
+      '  if [ "$prev" = "update-ref" ] && [ "${a#refs/heads/patrol/}" != "$a" ]; then update=1; fi',
+      '  prev="$a"',
+      "done",
+      'if [ "$update" = "1" ]; then exit 1; fi',
+      `exec ${realGit} "$@"`,
+      "",
+    ].join("\n"),
+  );
+  spawnSync("chmod", ["755", join(shim, "git")]);
+  try {
+    const { runKey, commit } = completeRun(fixture);
+    const failing = spawnSync(
+      "bun",
+      [cliPath, "forge", "--repo", fixture.repo, "--run", runKey, "--bare", fixture.bare],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        env: { ...process.env, PATH: `${shim}:${process.env.PATH ?? ""}` },
+      },
+    );
+    expect(failing.status).toBe(1);
+    expect(failing.stdout ?? "").toBe("");
+    expect(failing.stderr ?? "").toContain(
+      "error: bare: branch could not be created in the destination",
+    );
+    expect(bareRefs(fixture.bare)).toEqual([]);
+    // The object may already be in the destination; that is not a published run.
+    const published = forge(fixture, runKey);
+    expect(published.code).toBe(0);
+    expect(field(published.stdout, "reused")).toBe("false");
+    expect(bareRefs(fixture.bare)).toEqual([`refs/heads/patrol/${runKey} ${commit}`]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a commit with more than one parent is refused even when its tree matches", () => {
+  const fixture = makeFixture();
+  const indexPath = join(fixture.root, "merge-index");
+  try {
+    const { runKey, runDir, commit } = completeRun(fixture);
+    const env: NodeJS.ProcessEnv = { ...gitEnv(), GIT_INDEX_FILE: indexPath };
+    const tree = mustGit(fixture.repo, ["rev-parse", `${commit}^{tree}`]).trim();
+    const secondParent = mustGit(fixture.repo, ["rev-parse", `${fixture.base}~1`]).trim();
+    const merge = spawnSync(
+      "git",
+      [
+        "-C",
+        fixture.repo,
+        "commit-tree",
+        tree,
+        "-p",
+        fixture.base,
+        "-p",
+        secondParent,
+        "-m",
+        "merge",
+      ],
+      { encoding: "utf8", env },
+    );
+    expect(merge.status).toBe(0);
+    const mergeCommit = (merge.stdout ?? "").trim();
+    expect(
+      mustGit(fixture.repo, ["rev-list", "--parents", "-n", "1", mergeCommit]).trim().split(/\s+/),
+    ).toHaveLength(3);
+
+    const evidenceFile = join(runDir, "effect", "evidence.json");
+    const evidence = JSON.parse(readFileSync(evidenceFile, "utf8")) as Record<string, unknown>;
+    writeFileSync(
+      evidenceFile,
+      `${JSON.stringify({ ...evidence, commit: mergeCommit }, null, 2)}\n`,
+      "utf8",
+    );
+    const result = forge(fixture, runKey);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain(
+      "error: commit: run evidence commit must have exactly one parent",
+    );
+    expect(bareRefs(fixture.bare)).toEqual([]);
+  } finally {
+    rmSync(indexPath, { force: true });
+    fixture.cleanup();
+  }
+});
+
+test("a run state whose base disagrees with the receipt is refused", () => {
+  const fixture = makeFixture();
+  try {
+    const { runKey, runDir } = completeRun(fixture);
+    const statePath = join(runDir, "state.json");
+    const state = JSON.parse(readFileSync(statePath, "utf8")) as {
+      identity: { base: string };
+    } & Record<string, unknown>;
+    writeFileSync(
+      statePath,
+      `${JSON.stringify({ ...state, identity: { ...state.identity, base: "b".repeat(40) } }, null, 2)}\n`,
+      "utf8",
+    );
+    const result = forge(fixture, runKey);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("error: state: run state base does not match the receipt");
+    expect(bareRefs(fixture.bare)).toEqual([]);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("a destination that is missing or not bare is refused", () => {
   const fixture = makeFixture();
   try {
@@ -395,18 +580,12 @@ test("an existing branch at another commit is refused and never moved", () => {
 test("an invalid run key is refused without touching the destination", () => {
   const fixture = makeFixture();
   try {
-    const result = cli([
-      "forge",
-      "--repo",
-      fixture.repo,
-      "--run",
-      "../../etc",
-      "--bare",
-      fixture.bare,
-    ]);
-    expect(result.code).toBe(1);
-    expect(result.stderr).toContain("error: run: run key is invalid");
-    expect(bareRefs(fixture.bare)).toEqual([]);
+    for (const run of ["../../etc", "/etc/passwd", "A".repeat(24), "0".repeat(23)]) {
+      const result = cli(["forge", "--repo", fixture.repo, "--run", run, "--bare", fixture.bare]);
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("error: run: run key is invalid");
+      expect(bareRefs(fixture.bare)).toEqual([]);
+    }
   } finally {
     fixture.cleanup();
   }
@@ -441,4 +620,11 @@ test("the source repository keeps its own state after publication", () => {
   } finally {
     fixture.cleanup();
   }
+});
+
+test("the repository policy allows three build/review attempts", () => {
+  const policy = readFileSync(join(repoRoot, "AGENTS.md"), "utf8");
+  expect(policy).toContain("three attempts");
+  expect(policy).toContain("1/3");
+  expect(policy).not.toContain("two review rounds");
 });
