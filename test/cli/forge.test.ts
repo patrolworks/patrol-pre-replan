@@ -279,6 +279,59 @@ test("evidence pointing at another commit is refused and the destination stays u
   }
 });
 
+test("a commit whose parent is the base but whose tree diverges is refused", () => {
+  const fixture = makeFixture();
+  const indexPath = join(fixture.root, "divergent-index");
+  try {
+    const { runKey, runDir } = completeRun(fixture);
+    const env: NodeJS.ProcessEnv = { ...gitEnv(), GIT_INDEX_FILE: indexPath };
+    const blob = spawnSync("git", ["-C", fixture.repo, "hash-object", "-w", "--stdin"], {
+      input: "# unrelated content\n",
+      encoding: "utf8",
+      env: gitEnv(),
+    });
+    expect(blob.status).toBe(0);
+    const blobSha = (blob.stdout ?? "").trim();
+    const steps = [
+      ["read-tree", fixture.base],
+      ["update-index", "--add", "--cacheinfo", "100644", blobSha, "unrelated.md"],
+      ["write-tree"],
+    ];
+    let tree = "";
+    for (const step of steps) {
+      const result = spawnSync("git", ["-C", fixture.repo, ...step], {
+        encoding: "utf8",
+        env,
+      });
+      expect(result.status).toBe(0);
+      if (step[0] === "write-tree") tree = (result.stdout ?? "").trim();
+    }
+    expect(tree).not.toBe("");
+    const divergent = spawnSync(
+      "git",
+      ["-C", fixture.repo, "commit-tree", tree, "-p", fixture.base, "-m", "divergent child"],
+      { encoding: "utf8", env: gitEnv() },
+    );
+    expect(divergent.status).toBe(0);
+    const commit = (divergent.stdout ?? "").trim();
+    expect(mustGit(fixture.repo, ["rev-parse", `${commit}^`]).trim()).toBe(fixture.base);
+    expect(mustGit(fixture.repo, ["rev-parse", `${commit}^{tree}`]).trim()).toBe(tree);
+
+    const evidenceFile = join(runDir, "effect", "evidence.json");
+    const evidence = JSON.parse(readFileSync(evidenceFile, "utf8")) as Record<string, unknown>;
+    writeFileSync(evidenceFile, `${JSON.stringify({ ...evidence, commit }, null, 2)}\n`, "utf8");
+    const result = forge(fixture, runKey);
+    expect(result.code).toBe(1);
+    expect(result.stdout).toBe("");
+    expect(result.stderr).toContain("error: commit:");
+    expect(result.stderr).toContain("tree diverges");
+    expect(bareRefs(fixture.bare)).toEqual([]);
+  } finally {
+    rmSync(indexPath, { force: true });
+    fixture.cleanup();
+  }
+});
+
 test("a destination that is missing or not bare is refused", () => {
   const fixture = makeFixture();
   try {
