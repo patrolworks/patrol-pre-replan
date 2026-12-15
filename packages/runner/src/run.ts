@@ -17,6 +17,18 @@ import { type Card, isAllowedPath, parseCard } from "../../core/src/card.ts";
 import { parseResult, ResultError, type TaskIdentity } from "../../core/src/result.ts";
 import { barrierPoint } from "./barrier.ts";
 import { assertBranchAvailable, ensureExisting } from "./branch.ts";
+import {
+  CHILD_TOKEN_ENV,
+  type ChildIdentity,
+  type ChildProof,
+  childToken,
+  confirmGone,
+  enumerateRunChildren,
+  observeProcess,
+  proveChild,
+  readChildIdentity,
+  writeChildIdentity,
+} from "./child-identity.ts";
 import { RunnerError } from "./errors.ts";
 import { readFixtureControls } from "./fake.ts";
 import { type RunEffect, type RunState, readState, writeState } from "./state.ts";
@@ -139,11 +151,6 @@ function signalProcess(pid: number, signal: NodeJS.Signals): void {
   }
 }
 
-async function waitForDead(pid: number, timeoutMs: number): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (isProcessAlive(pid) && Date.now() < deadline) await sleep(25);
-}
-
 function isRegisteredWorktree(repo: string, workspace: string): boolean {
   return git(repo, ["worktree", "list", "--porcelain"])
     .split("\n")
@@ -185,13 +192,20 @@ function cleanupTurnResources(
 }
 
 function cleanupTempFiles(runDir: string): void {
-  for (const name of ["turn.json", "result.json", "error.json", "child.ready"]) {
+  for (const name of [
+    "turn.json",
+    "result.json",
+    "error.json",
+    "child.ready",
+    "child.identity.json",
+  ]) {
     rmSync(join(runDir, name), { force: true });
   }
   if (!existsSync(runDir)) return;
   for (const entry of readdirSync(runDir, { withFileTypes: true })) {
     if (
       entry.name.startsWith(".effect-") ||
+      entry.name.startsWith(`.${"child.identity.json"}.`) ||
       (entry.name.startsWith("state.json.") && entry.name.endsWith(".tmp"))
     ) {
       rmSync(join(runDir, entry.name), { recursive: true, force: true });
@@ -199,16 +213,143 @@ function cleanupTempFiles(runDir: string): void {
   }
 }
 
-function ownsChildProcess(pid: number, runDir: string): boolean {
-  try {
-    const command = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    return command.includes("fake-child.ts") && command.includes(runDir);
-  } catch {
-    return false;
+interface RunChildExpectation {
+  token: string;
+  turn: string;
+  pgid?: number;
+  startedAt?: string;
+}
+
+function runChildExpectation(runDir: string): RunChildExpectation {
+  return { token: childToken(runDir), turn: join(runDir, "turn.json") };
+}
+
+/**
+ * Expectation for one candidate. When the published record names that pid, every field it carries takes part
+ * in the comparison; a candidate without a record must prove the instance from the process itself.
+ */
+function expectationFor(
+  runDir: string,
+  pid: number,
+  identity: ChildIdentity | null,
+): RunChildExpectation {
+  const expected = runChildExpectation(runDir);
+  if (identity !== null && identity.pid === pid) {
+    return { ...expected, pgid: identity.pgid, startedAt: identity.startedAt };
   }
+  return expected;
+}
+
+/** A record must describe this run before any of its fields are trusted. */
+function recordForRun(runDir: string): ChildIdentity | null {
+  const identity = readChildIdentity(runDir);
+  if (identity === null) return null;
+  const expected = runChildExpectation(runDir);
+  if (identity.token !== expected.token || identity.turn !== expected.turn) {
+    throw new RunnerError("state", "run child identity does not describe this run");
+  }
+  return identity;
+}
+
+/** Wait until the instance just started is observable and leads its own group. */
+/**
+ * Observe the instance that was just started. Returns null when the child already finished before it could be
+ * observed: a finished turn needs no identity, because there is nothing left to prove before a signal.
+ */
+async function observeStartedChild(
+  pid: number,
+  child: ChildProcess,
+): Promise<{ pgid: number; startedAt: string } | null> {
+  const deadline = Date.now() + 3000;
+  let last = "the process could not be observed";
+  while (Date.now() < deadline) {
+    if (child.exitCode !== null || child.signalCode !== null) return null;
+    const observation = observeProcess(pid);
+    if (observation.kind === "observed") {
+      // Group leadership is proven when the signal is sent, not here: on Linux the child may still be
+      // joining its own session for a moment after the spawn returns.
+      return { pgid: observation.process.pgid, startedAt: observation.process.startedAt };
+    }
+    if (observation.kind === "absent") return null;
+    last = observation.reason;
+    await sleep(25);
+  }
+  throw new RunnerError("state", `run child process identity cannot be established: ${last}`);
+}
+
+/** Proof that never throws: an unreadable process table becomes an `unverifiable` answer. */
+function proveOrReason(pid: number, expected: RunChildExpectation): ChildProof {
+  try {
+    return proveChild(pid, expected);
+  } catch (error) {
+    const reason = error instanceof RunnerError ? error.message : "process cannot be inspected";
+    return { ok: false, kind: "unverifiable", reason };
+  }
+}
+
+type StopOutcome = { stopped: true } | { stopped: false; pid: number; reason: string };
+
+/**
+ * Stop the child this controller started. The child object decides whether a signal is allowed at all,
+ * so an exited child whose pid could already belong to someone else is never signalled, and the identity
+ * of the instance is proven before the signal and confirmed after it.
+ */
+async function stopOwnChild(
+  child: ChildProcess | null,
+  exitPromise: Promise<ChildExit> | null,
+  runDir: string,
+): Promise<StopOutcome> {
+  if (child === null || exitPromise === null) return { stopped: true };
+  const pid = child.pid;
+  if (pid === undefined) return { stopped: true };
+  if (child.exitCode !== null || child.signalCode !== null) return { stopped: true };
+  const proof = proveOrReason(pid, expectationFor(runDir, pid, recordForRun(runDir)));
+  if (!proof.ok) {
+    if (proof.kind === "absent") return { stopped: true };
+    return { stopped: false, pid, reason: proof.reason };
+  }
+  child.kill("SIGKILL");
+  const exited = await Promise.race([
+    exitPromise.then(() => true),
+    sleep(KILL_WAIT_MS).then(() => false),
+  ]);
+  const death = await confirmGone(pid, proof.observed.startedAt, KILL_WAIT_MS);
+  if (!exited) return { stopped: false, pid, reason: "exit was not confirmed" };
+  if (death.kind !== "gone") {
+    return {
+      stopped: false,
+      pid,
+      reason: death.kind === "unverifiable" ? death.reason : "process is still alive",
+    };
+  }
+  return { stopped: true };
+}
+
+/**
+ * Stop one child of this run. A pid that this run explicitly links to itself (state `childPid` or the published
+ * record) must prove it is that child: evidence that contradicts the link is a refusal, never a silent skip.
+ */
+async function stopProvenChild(
+  pid: number,
+  runDir: string,
+  identity: ChildIdentity | null,
+  linked: boolean,
+): Promise<void> {
+  const proof = proveChild(pid, expectationFor(runDir, pid, identity));
+  if (proof.ok) {
+    signalProcess(pid, "SIGKILL");
+    const death = await confirmGone(pid, proof.observed.startedAt, KILL_WAIT_MS);
+    if (death.kind === "unverifiable") {
+      throw new RunnerError("state", `run child death cannot be confirmed: ${death.reason}`);
+    }
+    if (death.kind !== "gone") {
+      throw new RunnerError("state", "run child process survived SIGKILL");
+    }
+    return;
+  }
+  if (proof.kind === "absent") return;
+  if (proof.kind === "foreign" && !linked) return;
+  throw new RunnerError("state", `run child process cannot be verified: ${proof.reason}`);
 }
 
 function effectPath(runDir: string, relative: string): string {
@@ -262,23 +403,60 @@ function childExitPromise(child: ChildProcess): Promise<ChildExit> {
   });
 }
 
-async function cancelChild(pid: number, exitPromise: Promise<ChildExit>): Promise<string> {
+type CancelOutcome = { kind: "cancelled"; cause: string } | { kind: "unconfirmed"; reason: string };
+
+/**
+ * Controlled cancellation sends the same proof as recovery: neither TERM nor KILL leaves this function without the
+ * identity of the instance being proven again just before the signal and its death confirmed afterwards.
+ */
+async function cancelChild(
+  child: ChildProcess,
+  exitPromise: Promise<ChildExit>,
+  runDir: string,
+): Promise<CancelOutcome> {
+  const pid = child.pid;
+  if (pid === undefined) return { kind: "cancelled", cause: "cancelled: child had already exited" };
+  if (child.exitCode !== null || child.signalCode !== null) {
+    return { kind: "cancelled", cause: "cancelled: child had already exited" };
+  }
+  const first = proveOrReason(pid, expectationFor(runDir, pid, recordForRun(runDir)));
+  if (!first.ok) {
+    if (first.kind === "absent") {
+      return { kind: "cancelled", cause: "cancelled: child had already exited" };
+    }
+    return { kind: "unconfirmed", reason: first.reason };
+  }
   signalProcess(pid, "SIGTERM");
-  const first = await Promise.race([
+  const winner = await Promise.race([
     exitPromise.then(() => "exited" as const),
     sleep(CANCEL_GRACE_MS).then(() => "timeout" as const),
   ]);
-  if (first === "exited") {
-    await waitForDead(pid, 1000);
-    if (isProcessAlive(pid))
-      throw new RunnerError("cancel", "child process did not exit after TERM");
-    return "cancelled: child terminated after TERM";
+  const afterTerm = await confirmGone(pid, first.observed.startedAt, KILL_WAIT_MS);
+  if (afterTerm.kind === "unverifiable") return { kind: "unconfirmed", reason: afterTerm.reason };
+  if (winner === "exited") {
+    if (afterTerm.kind !== "gone") return { kind: "unconfirmed", reason: "process is still alive" };
+    return { kind: "cancelled", cause: "cancelled: child terminated after TERM" };
+  }
+  if (afterTerm.kind === "gone") {
+    return { kind: "cancelled", cause: "cancelled: child terminated after TERM" };
+  }
+  const second = proveOrReason(pid, expectationFor(runDir, pid, recordForRun(runDir)));
+  if (!second.ok) {
+    if (second.kind === "absent") {
+      return { kind: "cancelled", cause: "cancelled: child terminated after TERM" };
+    }
+    return { kind: "unconfirmed", reason: second.reason };
   }
   signalProcess(pid, "SIGKILL");
   await Promise.race([exitPromise, sleep(KILL_WAIT_MS)]);
-  await waitForDead(pid, KILL_WAIT_MS);
-  if (isProcessAlive(pid)) throw new RunnerError("cancel", "child process survived SIGKILL");
-  return "cancelled: child ignored TERM and was killed";
+  const death = await confirmGone(pid, second.observed.startedAt, KILL_WAIT_MS);
+  if (death.kind !== "gone") {
+    return {
+      kind: "unconfirmed",
+      reason: death.kind === "unverifiable" ? death.reason : "process is still alive",
+    };
+  }
+  return { kind: "cancelled", cause: "cancelled: child ignored TERM and was killed" };
 }
 
 function readChildError(runDir: string): { code: string; message: string } | null {
@@ -417,14 +595,21 @@ async function reconcile(
     throw new RunnerError("run", "run is already active");
   }
   const owned = resolveOwnedTurn(gitDir, runKey, state);
-  if (state.childPid !== null && state.childPid !== process.pid && isProcessAlive(state.childPid)) {
-    if (!ownsChildProcess(state.childPid, runDir)) {
-      throw new RunnerError("state", "run child process cannot be verified");
-    }
-    signalProcess(state.childPid, "SIGKILL");
-    await waitForDead(state.childPid, 3000);
-    if (isProcessAlive(state.childPid)) {
-      throw new RunnerError("state", "run child process survived SIGKILL");
+  const identity = recordForRun(runDir);
+  const turnPath = join(runDir, "turn.json");
+  const linked = new Set<number>();
+  if (state.childPid !== null && state.childPid !== process.pid) linked.add(state.childPid);
+  if (identity !== null) linked.add(identity.pid);
+  const discovered = enumerateRunChildren(turnPath);
+  const candidates = new Set<number>([...linked, ...discovered]);
+  for (const pid of candidates) {
+    await stopProvenChild(pid, runDir, identity, linked.has(pid));
+  }
+  for (const pid of enumerateRunChildren(turnPath)) {
+    const proof = proveChild(pid, expectationFor(runDir, pid, identity));
+    if (proof.ok) throw new RunnerError("state", "run child process survived SIGKILL");
+    if (proof.kind === "unverifiable") {
+      throw new RunnerError("state", `run child process cannot be verified: ${proof.reason}`);
     }
   }
   if (owned !== null) removeOwnedTurn(repo, owned);
@@ -503,6 +688,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
   writeState(runDir, state);
   const cancel = createCancelSignal();
   let terminal = false;
+  let child: ChildProcess | null = null;
+  let exitPromise: Promise<ChildExit> | null = null;
   try {
     const turn = acquireTurnDir(gitDir, key);
     const workspace = turn.workspace;
@@ -525,25 +712,55 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       }),
       "utf8",
     );
-    const child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
+    child = spawn(process.execPath, [CHILD_SCRIPT, turnPath], {
       detached: true,
       stdio: "ignore",
+      env: { ...process.env, [CHILD_TOKEN_ENV]: childToken(runDir) },
     });
     const childPid = child.pid;
     if (childPid === undefined) throw new RunnerError("result", "fake turn could not start");
+    exitPromise = childExitPromise(child);
+    await barrierPoint("before-child-identity");
+    const started = await observeStartedChild(childPid, child);
+    if (started !== null) {
+      writeChildIdentity(runDir, {
+        schema: "child/1",
+        pid: childPid,
+        pgid: started.pgid,
+        startedAt: started.startedAt,
+        token: childToken(runDir),
+        turn: turnPath,
+      });
+    }
+    await barrierPoint("after-spawn");
     state.childPid = childPid;
     writeState(runDir, state);
-    const exitPromise = childExitPromise(child);
+    await barrierPoint("after-child-pid");
+    const wait = exitPromise;
     const winner = await Promise.race([
-      exitPromise.then((exit) => ({ kind: "exit" as const, exit })),
+      wait.then((exit) => ({ kind: "exit" as const, exit })),
       cancel.promise.then(() => ({ kind: "cancel" as const })),
     ]);
     if (winner.kind === "cancel" || cancel.cancelled()) {
-      const cause = await cancelChild(childPid, exitPromise);
+      const cancelled = await cancelChild(child, wait, runDir);
+      if (cancelled.kind === "unconfirmed") {
+        // The child may still be alive: keep the identifiers so a later invocation can prove and stop it.
+        state.status = "running";
+        state.cause = null;
+        state.controllerPid = null;
+        state.childPid = childPid;
+        writeState(runDir, state);
+        cancel.dispose();
+        terminal = true;
+        throw new RunnerError(
+          "state",
+          `run child process could not be stopped: ${cancelled.reason}`,
+        );
+      }
       cleanupTurnResources(repo, gitDir, key, state);
       cleanupTempFiles(runDir);
       state.status = "interrupted";
-      state.cause = cause;
+      state.cause = cancelled.cause;
       state.controllerPid = null;
       state.childPid = null;
       state.workspace = null;
@@ -631,6 +848,16 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     return successFromState(repo, runDir, state, task, false);
   } catch (error) {
     if (!terminal) {
+      const stop = await stopOwnChild(child, exitPromise, runDir);
+      if (!stop.stopped) {
+        // Keep the run recoverable: the identifiers stay so the next invocation can prove and stop it.
+        state.status = "running";
+        state.cause = null;
+        state.controllerPid = null;
+        state.childPid = stop.pid;
+        writeState(runDir, state);
+        throw new RunnerError("state", `run child process could not be stopped: ${stop.reason}`);
+      }
       try {
         cleanupTurnResources(repo, gitDir, key, state);
         cleanupTempFiles(runDir);

@@ -312,6 +312,11 @@ test("demo: hard kill before workRoot is recovered from the stable root with ano
     expect(prepared.workRoot).toBeNull();
     expect(prepared.workspace).toBeNull();
 
+    // The barrier stops at every window it reaches; this test only wants `before-work-root`, so the
+    // later windows are released up front and clone B can finish after the kill of A.
+    for (const later of ["before-child-identity", "after-spawn", "after-child-pid"]) {
+      writeFileSync(join(barrierB, `${later}.release`), "go\n");
+    }
     const runningB = startCli(
       ["run", "--repo", neighbour.repo, "--card", neighbour.card],
       barrierEnv(barrierB),

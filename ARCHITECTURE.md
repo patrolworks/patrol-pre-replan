@@ -8,7 +8,13 @@ This document describes the code and state that exist in this repository today.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
 - `packages/runner/src/barrier.ts` implements the deterministic test barrier, restricted to a private test-owned
-  directory with create-only markers.
+  directory with create-only markers; `<point>.fail` fails the window on purpose so rollback is tested where it
+  happens.
+- `packages/runner/src/child-identity.ts` observes a pid through the kernel (`ps`, and `/proc/<pid>/environ` on Linux)
+  and proves that it is this run's child before anything is signalled. Existence comes from a full pid listing, so an
+  empty answer for one field is an incomplete inspection and refuses instead of meaning "gone"; argv and environment
+  are separated (on BSD by requiring the merged view to start with the argv) and death is confirmed against the
+  observed instance.
 - `packages/runner/src/branch.ts` builds the deterministic commit that applies a run patch, creates the local branch
   create-only, and reads and writes the `evidence/1` file.
 - `packages/runner/src/errors.ts` defines `RunnerError`, the runner error type carrying a stable code.
@@ -51,7 +57,13 @@ the same run by that key and never creates a second effect.
    `<git-dir>/patrol/turns/<run-key>` and publish its `owner.json` (`turn-owner/1`: run key, canonical Git
    directory, and turn root) atomically before acquiring any resource. Write `running` with the workspace paths
    and controller PID, then create a disposable Git worktree from the base at `<turn-dir>/workspace`.
-3. Start the fake executor as a detached child process in its own process group, record its PID, and wait for it.
+3. Start the fake executor as a detached child process in its own process group with the run token in its
+   environment. Before the PID is persisted, publish the child identity atomically (temporary file plus create-only
+   link, so a crash leaves either no file or the whole record) in `<run-dir>/child.identity.json` (`child/1`: pid,
+   process group, kernel start time, run token, turn file), so the instance is identifiable even if the controller
+   dies before writing `childPid`. The record is skipped only when the child object has already delivered its exit,
+   in which case there is no live child to identify. Group leadership is required when a signal is sent, not at
+   spawn time. Only then persist `childPid` and wait for the child.
 4. On success, read and validate `result/1`, stage the workspace change, check every changed path against the card
    allowlist, and compute the patch and receipt. Write the patch and the receipt into a temporary directory, assert
    that no local branch already points at a different commit, and rename the directory to `effect/` once. Clean the
@@ -68,11 +80,26 @@ the same run by that key and never creates a second effect.
    `prepared` or `running` with a dead controller. It computes the same stable turn root from the Git directory,
    inventories the root, and verifies the persisted state paths plus the run's owner evidence before touching any
    path; missing or invalid evidence, or a symlinked root, entry or owner, is refused with an explicit `state` error
-   and nothing is removed. It then kills any surviving child process group, removes only the exact worktree entry
-   at `<turn-dir>/workspace` and the owned turn directory (never a repository-wide prune), removes temporary files,
-   preserves any effect already written, writes `interrupted` with the cause, and reports it. No local branch or
-   evidence exists for an interrupted run. Re-invoking an interrupted run reports the stored state without running
-   the turn again.
+   and nothing is removed. Surviving children are then identified from their own evidence, never from the listing
+   alone: the persisted PID, the PID in the identity record and any process whose argv names this run's turn file are
+   candidates, and each one is proven by its argv naming this run, its environment carrying the run token while its
+   argv does not, its leading the process group that would be signalled, and — when the record names that pid — its
+   process group and kernel start time matching the record. A candidate with no link to this run that proves to be
+   another process is left alone. A pid the run links to itself — the persisted `childPid` or the identity record —
+   whose evidence contradicts that link, and any candidate whose evidence cannot be read, stops the recovery with an
+   explicit `state` error and the run keeps its state, so nothing is reported as recovered while a child may be
+   alive. Death is confirmed
+   against the observed instance, where a recycled PID shows a different start time. Only then does it remove the
+   exact worktree entry at `<turn-dir>/workspace` and the owned turn directory (never a repository-wide prune),
+   remove temporary files, preserve any effect already written, write `interrupted` with the cause, and report it.
+   No local branch or evidence exists for an interrupted run. Re-invoking an interrupted run reports the stored
+   state without running the turn again.
+
+A failure inside a lifecycle window (including the test barrier) rolls back through the child object: a child that
+has not exited is proven the same way and killed, its exit and disappearance are confirmed, and only then is the
+run written as `failed` with its identifiers cleared. If the stop cannot be proven, the run is left `running` with
+its `childPid`, workspace and turn directory intact, and the invocation fails with an explicit `state` error, so a
+later invocation can still prove and stop that child instead of losing it.
 
 A run with a distinct card key can still run in the same repository.
 
@@ -84,6 +111,13 @@ written when the effect directory is created; `evidence.json` is written only af
 receipt contains only constrained metadata: run key, task id, base, candidate, category, score, finding count, and
 the patch file name and SHA-256. It does not copy the brief or finding messages, so operator input and turn text
 cannot leak into the receipt.
+
+A run publishes `<run-dir>/child.identity.json` (`child/1`: pid, process group, kernel start time, run token and turn
+file) as soon as the child starts and before `childPid` reaches the state file, so an inherited instance can be
+recognised after a hard kill; it is written atomically and removed with the other temporary run files once no child
+of that run survives. The record is deliberately absent when the child had already exited before it could be
+observed: a finished turn keeps no identity, and recovery then relies on the process evidence alone. Group leadership
+is checked when a signal is about to be sent, never assumed from the spawn.
 
 The evidence file records the run key, the base, the local branch (`patrol/<run-key>`), the commit that branch points
 at, and the patch file name and SHA-256. The commit is built with Git plumbing from the base tree and the patch, so

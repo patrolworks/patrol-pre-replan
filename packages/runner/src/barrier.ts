@@ -29,6 +29,10 @@ export async function barrierPoint(name: string): Promise<void> {
   }
   const ready = join(directory, `${name}.ready`);
   const release = join(directory, `${name}.release`);
+  const failure = join(directory, `${name}.fail`);
+  if (existsSync(failure)) {
+    throw new RunnerError("state", `test barrier ${name} was failed by the test`);
+  }
   try {
     writeFileSync(ready, "ready\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
   } catch (error) {
@@ -39,6 +43,9 @@ export async function barrierPoint(name: string): Promise<void> {
   }
   const deadline = Date.now() + RELEASE_TIMEOUT_MS;
   while (!existsSync(release)) {
+    if (existsSync(failure)) {
+      throw new RunnerError("state", `test barrier ${name} was failed by the test`);
+    }
     if (Date.now() >= deadline) throw new RunnerError("state", "test barrier timed out");
     await new Promise<void>((resolveSleep) => setTimeout(resolveSleep, 10));
   }
