@@ -258,6 +258,27 @@ async function killAt(
   }
 }
 
+/** Make the phase marker impossible to remove: a directory is not deleted by a non-recursive force removal. */
+function blockPhaseRemoval(repo: string, runKey: string, label: string): void {
+  const phaseFile = join(runDirOf(repo, runKey), "phase.json");
+  rmSync(phaseFile, { force: true });
+  mkdirSync(phaseFile);
+  writeFileSync(join(phaseFile, label), "", "utf8");
+}
+
+function childProcessesFor(repo: string, runKey: string): number[] {
+  const listing = spawnSync("ps", ["-ww", "-eo", "pid=,args="], { encoding: "utf8" });
+  const runDir = runDirOf(repo, runKey);
+  const pids: number[] = [];
+  for (const line of (listing.stdout ?? "").split("\n")) {
+    const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+    if (match === null) continue;
+    if (!(match[2] ?? "").includes("fake-child.ts") || !(match[2] ?? "").includes(runDir)) continue;
+    pids.push(Number(match[1]));
+  }
+  return pids;
+}
+
 test("demo: a hard kill at worktree-pre reopens interrupted and removes only its own resources", async () => {
   const fixture = makeFixture({ delayMs: 15000 });
   try {
@@ -484,6 +505,172 @@ test("an interrupted cleanup is retried because the turn proof outlives the clea
     expect(readPhase(fixture.repo, runKey)).toBeNull();
   } finally {
     killHard(recover?.child);
+    fixture.cleanup();
+  }
+}, 40000);
+
+test("a failure to discard the markers never rewrites a completed run", async () => {
+  const fixture = makeFixture({ holdAfterEffectMs: 4000 });
+  let controller: ChildProcess | undefined;
+  try {
+    const running = startCli(fixture, process.env);
+    controller = running.child;
+    let runKey = "";
+    let runDir = "";
+    let receipt = "";
+    const settle = async (): Promise<void> => {
+      await waitFor(() => {
+        const keys = existsSync(runsRootOf(fixture.repo))
+          ? readdirSync(runsRootOf(fixture.repo))
+          : [];
+        if (keys.length !== 1) return false;
+        runKey = keys[0] as string;
+        runDir = runDirOf(fixture.repo, runKey);
+        receipt = join(runDir, "effect", "receipt.json");
+        return existsSync(receipt);
+      }, "run effect");
+    };
+    await settle();
+    blockPhaseRemoval(fixture.repo, runKey, "blocked");
+
+    const result = await running.done;
+    controller = undefined;
+    expect(result.code).toBe(0);
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("status: ok");
+    expect(readState(fixture.repo, runKey).status).toBe("completed");
+    expect(existsSync(receipt)).toBe(true);
+
+    const reopened = runCli(fixture);
+    expect(reopened.code).toBe(0);
+    expect(reopened.stdout).toContain("reused: true");
+    expect(existsSync(receipt)).toBe(true);
+  } finally {
+    killHard(controller);
+    fixture.cleanup();
+  }
+}, 40000);
+
+test("a failure to discard the markers never rewrites an interrupted run", async () => {
+  const fixture = makeFixture({ delayMs: 15000 });
+  let controller: ChildProcess | undefined;
+  try {
+    const running = startCli(fixture, process.env);
+    controller = running.child;
+    let runKey = "";
+    await waitFor(() => {
+      const keys = existsSync(runsRootOf(fixture.repo))
+        ? readdirSync(runsRootOf(fixture.repo))
+        : [];
+      if (keys.length !== 1) return false;
+      runKey = keys[0] as string;
+      const state = readState(fixture.repo, runKey);
+      return state.childPid !== null;
+    }, "recorded child pid");
+    blockPhaseRemoval(fixture.repo, runKey, "blocked");
+
+    controller.kill("SIGTERM");
+    const result = await running.done;
+    controller = undefined;
+    expect(result.stderr).toBe("");
+    expect(result.stdout).toContain("status: interrupted");
+    expect(readState(fixture.repo, runKey).status).toBe("interrupted");
+
+    const reopened = runCli(fixture);
+    expect(reopened.code).toBe(1);
+    expect(reopened.stdout).toContain("status: interrupted");
+    expect(readState(fixture.repo, runKey).status).toBe("interrupted");
+  } finally {
+    killHard(controller);
+    fixture.cleanup();
+  }
+}, 40000);
+
+test("a write-ahead failure before the worktree command leaves the worktree uncreated", async () => {
+  const fixture = makeFixture({ delayMs: 15000 });
+  const shim = join(fixture.root, "shim");
+  const log = join(fixture.root, "git-invocations");
+  const realGit = spawnSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).stdout.trim();
+  mkdirSync(shim);
+  writeFileSync(
+    join(shim, "git"),
+    [
+      "#!/bin/sh",
+      'prev=""',
+      "add=0",
+      'for a in "$@"; do',
+      '  if [ "$prev" = "worktree" ] && [ "$a" = "add" ]; then add=1; fi',
+      '  prev="$a"',
+      "done",
+      'if [ "$add" = "1" ]; then echo "worktree add" >> "' + log + '"; fi',
+      "exec " + realGit + ' "$@"',
+      "",
+    ].join("\n"),
+  );
+  spawnSync("chmod", ["755", join(shim, "git")]);
+  let controller: ChildProcess | undefined;
+  try {
+    pass(fixture, "before-work-root");
+    hold(fixture, "after-worktree-pre");
+    const running = startCli(
+      fixture,
+      barrierEnv(fixture, { PATH: `${shim}:${process.env.PATH ?? ""}` }),
+    );
+    controller = running.child;
+    await waitFor(
+      () => existsSync(join(fixture.barrier, "after-worktree-pre.ready")),
+      "after-worktree-pre barrier",
+    );
+    const runKey = singleRunKey(fixture.repo);
+    expect(readPhase(fixture.repo, runKey)?.phase).toBe("worktree-pre");
+    blockPhaseRemoval(fixture.repo, runKey, "blocked");
+    writeFileSync(join(fixture.barrier, "after-worktree-pre.release"), "go\n");
+
+    const result = await running.done;
+    controller = undefined;
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("error: state:");
+    expect(result.stderr).toContain("phase could not be published");
+    expect(existsSync(log)).toBe(false);
+    expect(worktreeCount(fixture.repo)).toBe(1);
+    expect(readState(fixture.repo, runKey).status).toBe("failed");
+  } finally {
+    killHard(controller);
+    fixture.cleanup();
+  }
+}, 40000);
+
+test("a write-ahead failure before the spawn leaves no child running", async () => {
+  const fixture = makeFixture({ delayMs: 4000 });
+  let controller: ChildProcess | undefined;
+  try {
+    pass(fixture, "before-work-root", "after-worktree-pre", "after-spawn-before-child-pid");
+    hold(fixture, "after-worktree-done");
+    const running = startCli(fixture, barrierEnv(fixture));
+    controller = running.child;
+    await waitFor(
+      () => existsSync(join(fixture.barrier, "after-worktree-done.ready")),
+      "after-worktree-done barrier",
+    );
+    const runKey = singleRunKey(fixture.repo);
+    expect(readPhase(fixture.repo, runKey)?.phase).toBe("worktree-done");
+    blockPhaseRemoval(fixture.repo, runKey, "blocked");
+    writeFileSync(join(fixture.barrier, "after-worktree-done.release"), "go\n");
+
+    // Independent witness: a spawned turn announces itself as a process naming this run directory.
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    expect(childProcessesFor(fixture.repo, runKey)).toEqual([]);
+
+    const result = await running.done;
+    controller = undefined;
+    expect(result.code).toBe(1);
+    expect(result.stderr).toContain("phase could not be published");
+    expect(childProcessesFor(fixture.repo, runKey)).toEqual([]);
+    const state = readState(fixture.repo, runKey);
+    expect(state.status).toBe("failed");
+    expect(state.childPid).toBeNull();
+  } finally {
+    killHard(controller);
     fixture.cleanup();
   }
 }, 40000);

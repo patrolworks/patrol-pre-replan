@@ -219,6 +219,18 @@ function ownsChildProcess(pid: number, runDir: string): boolean {
   }
 }
 
+/**
+ * Terminal evidence is discarded only after the terminal state is written, and its failure never changes that
+ * outcome: the state on disk already describes the run, and leftover markers are refused or overwritten next time.
+ */
+function discardPhaseEvidence(runDir: string): void {
+  try {
+    removePhaseEvidence(runDir);
+  } catch {
+    return;
+  }
+}
+
 function effectPath(runDir: string, relative: string): string {
   return join(runDir, relative);
 }
@@ -478,7 +490,7 @@ async function reconcile(
   // re-opening after a crash at this point can finish instead of refusing forever.
   await barrierPoint("before-terminal-state");
   writeState(runDir, state);
-  removePhaseEvidence(runDir);
+  discardPhaseEvidence(runDir);
   return state;
 }
 
@@ -600,8 +612,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
       state.workRoot = null;
       state.effect = effectFromDisk(runDir);
       writeState(runDir, state);
-      removePhaseEvidence(runDir);
       terminal = true;
+      discardPhaseEvidence(runDir);
       cancel.dispose();
       return interruptedFromState(runDir, state, task);
     }
@@ -678,8 +690,8 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
     state.workspace = null;
     state.workRoot = null;
     writeState(runDir, state);
-    removePhaseEvidence(runDir);
     terminal = true;
+    discardPhaseEvidence(runDir);
     return successFromState(repo, runDir, state, task, false);
   } catch (error) {
     if (!terminal) {
@@ -695,7 +707,7 @@ export async function runCard(options: RunOptions): Promise<RunResult> {
         state.workRoot = null;
         state.effect = effectFromDisk(runDir);
         writeState(runDir, state);
-        removePhaseEvidence(runDir);
+        discardPhaseEvidence(runDir);
       } catch {
         terminal = true;
       }
