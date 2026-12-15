@@ -7,6 +7,16 @@ This document describes the code and state that exist in this repository today.
 - `packages/core/src/card.ts` parses the card front matter (`base`, `allow`) and brief.
 - `packages/forge/src/local.ts` publishes one completed run into an explicit local bare repository; `errors.ts` holds
   its stable error codes.
+- `packages/harness/prompts/review-turn.v1.md` is the versioned review prompt (`review-turn/1`) and
+  `packages/harness/examples/result-review.v1.json` is the canonical `result/1` example with located findings.
+- `packages/harness/src/errors.ts` defines `HarnessError` with stable codes (`prompt`, `placeholder`, `example`,
+  `executor`).
+- `packages/harness/src/prompt.ts` renders the prompt template, checks required slots and unresolved placeholders, and
+  loads the versioned prompt and example files.
+- `packages/harness/src/preflight.ts` runs the offline preflight of the real prompt and example through the real
+  `result/1` parser.
+- `packages/harness/src/executor.ts` defines the `TurnExecutor` contract, the external executor adapter with an
+  injected transport, the deterministic in-memory stub transport, and the executor default selection.
 - `packages/core/src/result.ts` and `result.schema.json` define the `result/1` contract and its parser. The parser
   rejects errors with stable codes: `identity`, `schema`, `score`, and `category`.
 - `packages/runner/src/barrier.ts` implements the deterministic test barrier, restricted to a private test-owned
@@ -119,6 +129,42 @@ Only after all six checks does the command copy the commit into the destination 
 fetch head) and create the ref with an empty expected old value, so a concurrent ref is never overwritten. There is no
 remote, credential, push, pull request or network call.
 
+## Harness prompt, preflight, and executor boundary
+
+The first real harness is prepared offline; no external harness is called by `patrol run` or in CI in this card.
+`packages/harness/prompts/review-turn.v1.md` (`review-turn/1`) is the versioned review prompt and
+`packages/harness/examples/result-review.v1.json` is the canonical `result/1` example with located findings. The
+prompt template requires slots for task id, base and candidate, card brief, allowed paths and the canonical
+example. Rendering defines instruction precedence (prompt/result contract, then card brief and allowlist, then
+workspace files), embeds the canonical example, and fails with a `placeholder` error if any `{{...}}` placeholder
+is left in the prompt or example; a missing required slot is a `prompt` error.
+
+`runPreflight()` renders the real prompt with the canonical task inputs and passes the real example through
+`parseResult` (`result/1`). The canonical example covers task identity, candidate, the `review` category, score and
+findings with `path`/`line` location, `severity` and `message`. Missing finding locations fail with the parser's
+`schema` code and a category outside the allowlist with `category`; preflight errors are fixed messages that do not
+echo rejected example values. The preflight is deterministic, offline, writes no receipt, and runs in
+`bun run check` and CI.
+
+The external execution boundary is defined in `packages/harness/src/executor.ts`:
+
+- `TurnExecutor` is the executor contract (`kind` and `execute(input)` returning raw `result/1` data for the runner
+  to parse). `ExternalExecutorAdapter` implements `kind: "external"`; it renders the real review prompt, calls an
+  injected `ExternalExecutorTransport` with `{ prompt, task, workspace }` and an `AbortSignal` plus `timeoutMs`
+  (default 120000 ms), and rejects with an `executor` error on timeout, invalid response or transport failure
+  without echoing transport error text.
+- `StubExternalTransport` is the deterministic in-memory transport used by tests: it records requests and returns a
+  cloned result without any network call. No network transport is implemented in this repository.
+- `DEFAULT_EXECUTOR` is `fake`, `resolveExecutorKind()` accepts only `fake`, and `CI_EXECUTORS` contains only `fake`.
+  `patrol run` still always uses the deterministic fake child executor (`fake-child.ts`/`fake.ts`); there is no CLI
+  switch for the external adapter.
+
+Ownership and duration: the runner owns the disposable workspace, turn directory, Git state and cleanup for the
+whole run; the external adapter and transport receive the workspace path only as input for the bounded call and
+never remove resources, create refs or receive forge credentials. The adapter bounds a call with its timeout and
+abort signal; the runner remains the owner of the turn lifecycle, and no real external call or paid model is made
+in CI.
+
 ## State storage and boundaries
 
 State is file-based. One controller owns a run key at a time; stale runs are reconciled before any new work for that
@@ -129,4 +175,5 @@ The workspace is a disposable Git worktree inside the repository's Git metadata 
 invocations and independent of `TMPDIR`; cleanup trusts only owner evidence verified before removal. See
 [SECURITY.md](SECURITY.md) for the trust boundary and secret rules.
 
-Not present yet: forge integration, pull requests, extensions, parallel runs, API, UI, and paid model calls.
+Not present yet: remote forge integration and pull requests; extensions, parallel runs, API, UI, and paid model
+calls.
